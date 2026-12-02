@@ -32,6 +32,23 @@ logger = logging.getLogger(__name__)
 
 EventHandler = Callable[[Event], Awaitable[None]]
 
+# Transient streaming frames (event_deltas[] + legacy incremental). They are
+# NOT persisted events: history never returns them, and a delta frame can
+# carry the SAME id as the final complete event -- deduping them would mark
+# the final agent.message 'done' before it is ever handled (empty replies).
+_TRANSIENT_TYPES = frozenset(
+    {
+        "event_start",
+        "event_delta",
+        "agent.message_start",
+        "agent.content_block_start",
+        "agent.content_block_delta",
+        "agent.content_block_stop",
+        "agent.message_delta",
+        "agent.message_stop",
+    }
+)
+
 
 def _parse_sse(sse: ServerSentEvent, session_id: str) -> Event | None:
     if not sse.data:
@@ -109,7 +126,9 @@ class SseConsumer:
                 # Transport errors, non-200 connects, and handler failures all
                 # unwind to a bounded-backoff reconnect; the released dedup
                 # lease lets redelivery retry the failed event immediately.
-                logger.warning("SSE error for %s: %s", session_id, exc)
+                logger.warning(
+                    "SSE error for %s: %s: %s", session_id, type(exc).__name__, exc
+                )
             delay = self._retry_delays[min(attempt, len(self._retry_delays) - 1)]
             attempt += 1
             await asyncio.sleep(delay)
@@ -117,6 +136,10 @@ class SseConsumer:
     async def _process(
         self, session_id: str, event: Event, handler: EventHandler, cursor: str | None
     ) -> str | None:
+        if event.type in _TRANSIENT_TYPES:
+            # No lease, no cursor movement: only persisted events are durable.
+            await handler(event)
+            return cursor
         if not await self._dedup.claim("sse_event", event.id):
             return cursor  # done (permanent skip) or fresh lease in flight
         try:

@@ -11,9 +11,10 @@ claim -> handle -> done -> CAS-cursor ordering apply inside turns too.
 requires_action is resolved by RequiresActionHandler (deny-by-default for
 always_ask; custom tools land in M3).
 
-ASSUMPTION (contract lane must confirm): the final agent.message event carries
-the full reply in content blocks; incremental event_deltas frames without an
-id are skipped by the SSE parser.
+Verified against the official Session & Event data-structure docs: the final
+complete agent.message carries the full reply in top-level content blocks;
+event_start/event_delta frames are transient (they can share the final
+event's id) and bypass dedup/cursor in SseConsumer.
 """
 
 import asyncio

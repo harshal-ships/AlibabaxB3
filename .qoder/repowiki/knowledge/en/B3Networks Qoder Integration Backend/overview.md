@@ -1,1 +1,1 @@
-FastAPI service that bridges B3Networks AgentDuet channels to Qoder Cloud agents via a forward SSE client, MCP bridge, scoped business tools, and shared async persistence.
+Single-process FastAPI service that bridges B3Networks AgentDuet channels to Qoder Cloud agents, exposing HTTP, MCP, and telco/voice adapters over shared async persistence.

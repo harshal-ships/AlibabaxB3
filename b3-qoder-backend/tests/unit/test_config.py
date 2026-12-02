@@ -82,3 +82,34 @@ def test_pat_requires_pt_prefix() -> None:
             environment="local",
             qoder_pat="sa-not-a-pat",
         )
+
+
+@pytest.mark.usefixtures("required_env")
+def test_realtime_voice_rejects_non_preset() -> None:
+    # Regression: live call failed with 400 invalid_voice for "alloy".
+    with pytest.raises(ValidationError, match="preset"):
+        Settings(
+            _env_file=None,  # pyright: ignore[reportCallIssue]
+            qoder_realtime_voice="alloy",
+        )
+
+
+@pytest.mark.usefixtures("required_env")
+def test_realtime_voice_accepts_preset_and_empty(monkeypatch: pytest.MonkeyPatch) -> None:
+    settings = Settings(
+        _env_file=None,  # pyright: ignore[reportCallIssue]
+        qoder_realtime_voice="longanlingxin",
+    )
+    assert settings.qoder_realtime_voice == "longanlingxin"
+    monkeypatch.setenv("QODER_REALTIME_VOICE", "")
+    assert Settings(_env_file=None).qoder_realtime_voice is None  # pyright: ignore[reportCallIssue]
+
+
+@pytest.mark.usefixtures("required_env")
+def test_sse_read_timeout_accepts_env_string_with_floor(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Regression: the shared httpx 5s default tore the SSE stream down mid-turn.
+    monkeypatch.setenv("FORWARD_SSE_READ_TIMEOUT_SECONDS", "90")
+    assert Settings(_env_file=None).forward_sse_read_timeout_seconds == 90  # pyright: ignore[reportCallIssue]
+    monkeypatch.setenv("FORWARD_SSE_READ_TIMEOUT_SECONDS", "5")
+    with pytest.raises(ValidationError, match=">= 30"):
+        Settings(_env_file=None)  # pyright: ignore[reportCallIssue]

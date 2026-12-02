@@ -1,0 +1,1 @@
+httpx for HTTP + httpx-sse for Server-Sent Events; websockets for the realtime voice channel; no qca-sdk dependency. Idempotency keys are supplied by callers and forwarded as the `Idempotency-Key` header.

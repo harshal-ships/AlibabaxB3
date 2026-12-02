@@ -1,1 +1,1 @@
-Python 3.12, FastAPI + uvicorn, agentduet SDK, httpx/httpx-sse/websockets for outbound SSE and WebSocket, mcp for the MCP bridge, SQLAlchemy 2 async + asyncpg/aiosqlite with Alembic, pydantic-settings, structlog, prometheus-client, soxr/numpy for voice processing; built with hatchling and managed via uv.
+Python 3.12, FastAPI + uvicorn, agentduet SDK, httpx/httpx-sse/websockets, mcp, SQLAlchemy 2 async + asyncpg/aiosqlite with Alembic, pydantic-settings, structlog, prometheus-client, soxr/numpy; built with hatchling and managed via uv.

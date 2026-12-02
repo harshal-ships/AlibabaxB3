@@ -154,6 +154,52 @@ async def test_new_conversation_creates_identity_template_session_and_replies(
     assert active is not None and active.session_id == "sess_1"
 
 
+async def test_delta_frames_do_not_poison_dedup_of_final_message(settings, session_maker):
+    # Regression (live WA silence): event_delta frames carry the SAME id as
+    # the final agent.message. Deduping them marked the final event 'done'
+    # before handling -> empty reply, no error. Transient frames must bypass
+    # dedup and cursor entirely.
+    async with httpx.AsyncClient() as http, respx.mock:
+        respx.post(f"{BASE}/identities").mock(
+            return_value=httpx.Response(201, json={"id": "idn_1"})
+        )
+        respx.post(f"{BASE}/templates").mock(
+            return_value=httpx.Response(200, json={"id": "tmpl_1"})
+        )
+        respx.post(f"{BASE}/sessions").mock(
+            return_value=httpx.Response(201, json={"id": "sess_1"})
+        )
+        _mock_turn_api(
+            "sess_1",
+            {
+                "id": "evt_a",
+                "type": "event_start",
+                "session_id": "sess_1",
+                "event": {"id": "evt_a", "type": "agent.message"},
+            },
+            {
+                "id": "evt_a",
+                "type": "event_delta",
+                "session_id": "sess_1",
+                "event_id": "evt_a",
+                "delta": {
+                    "type": "content_delta",
+                    "index": 0,
+                    "content": {"type": "text", "text": "Hel"},
+                },
+            },
+            _agent_message("evt_a", "Hello!"),  # final complete event, SAME id
+            _end_turn("evt_i"),
+        )
+        service, _ = _service(http, settings, session_maker)
+        reply = await service.run_turn(
+            external_id="628120000111", conversation="conv_1", text="Hi", message_id="m1"
+        )
+
+    assert reply == "Hello!"  # final event was handled, not dedup-skipped
+    assert await CursorRepo(session_maker).get("sess_1") == "evt_i"
+
+
 async def test_active_session_is_reused_within_silence_window(settings, session_maker):
     mapping = MappingRepo(session_maker)
     await mapping.save_identity("628120000111", "idn_1")

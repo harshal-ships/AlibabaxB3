@@ -1,1 +1,0 @@
-httpx for HTTP + httpx-sse for Server-Sent Events; no qca-sdk dependency. Idempotency keys are supplied by callers and forwarded as the `Idempotency-Key` header.

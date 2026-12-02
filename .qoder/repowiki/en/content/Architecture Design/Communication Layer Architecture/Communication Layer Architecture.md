@@ -15,6 +15,14 @@
 - [test_sse_consumer.py](file://b3-qoder-backend/tests/unit/test_sse_consumer.py)
 </cite>
 
+## Update Summary
+**Changes Made**
+- Updated TelecomAdapter section to reflect enhanced retryable error codes including SERVER_DRAINING and REMOTE_ERROR.
+- Added documentation for TransportError exception handling in WhatsApp message sending.
+- Updated per-conversation lock implementation details to document WeakValueDictionary usage for automatic cleanup.
+- Enhanced error containment documentation within handler tasks to show improved isolation patterns.
+- Updated troubleshooting guide with new error codes and retry behaviors.
+
 ## Table of Contents
 1. [Introduction](#introduction)
 2. [Project Structure](#project-structure)
@@ -76,7 +84,7 @@ SC --> EV
 - [config.py:8-50](file://b3-qoder-backend/src/b3_backend/config.py#L8-L50)
 
 ## Core Components
-- TelecomAdapter: Entry point for WhatsApp inbound messages; integrates with AgentDuet SessionManager; manages per-conversation locks; deduplicates incoming messages; sends replies with retryable backoff.
+- TelecomAdapter: Entry point for WhatsApp inbound messages; integrates with AgentDuet SessionManager; manages per-conversation locks using WeakValueDictionary for automatic cleanup; deduplicates incoming messages; sends replies with retryable backoff for transient failures including TransportError exceptions.
 - TurnService: Orchestrates a single inbound text into a Qoder turn; resolves identity and session; submits user.message; consumes SSE until idle/end_turn; composes RequiresActionHandler and CustomToolExecutor.
 - ForwardClient: HTTP client for Qoder API; supports session creation, file upload, event submission, event history, and SSE streaming; implements idempotency keys, 401 refresh, and 429/5xx retries.
 - SseConsumer: Durable SSE consumer with crash-safe ordering; uses DedupRepo and CursorRepo; reconnects on EOF or transport errors; refreshes auth on 401.
@@ -135,21 +143,23 @@ TA->>WA : SendWAMessage(reply)
 ### TelecomAdapter: WhatsApp Entry Point and AgentDuet Integration
 Responsibilities:
 - Register AgentDuet handlers and dispatch incoming messages to per-conversation tasks.
-- Maintain per-conversation locks to serialize turns for the same conversation while allowing concurrency across different conversations.
+- Maintain per-conversation locks using WeakValueDictionary to serialize turns for the same conversation while allowing concurrency across different conversations. Weak values ensure automatic cleanup when conversations become idle.
 - Deduplicate incoming messages using DedupRepo to ensure at-least-once delivery semantics.
 - Open or adopt AgentDuet sessions, keeping them alive during turn execution.
-- Send replies back to WhatsApp with retryable backoff for transient failures.
+- Send replies back to WhatsApp with retryable backoff for transient failures including OutboundOverflowError, RequestTimeoutError, and TransportError exceptions.
 
 Key behaviors:
 - Non-WA messages are ignored; only text payloads are processed.
-- Outbound overflow and request timeout exceptions trigger retries with configured delays.
+- Retryable send error codes include OUTBOUND_MSG_OVERFLOW, SERVER_DRAINING, and REMOTE_ERROR for comprehensive back-pressure handling.
 - Reply messages reuse a stable client_msg_id to allow server-side deduplication.
+- Error containment ensures handler task failures don't escape into the shared TaskGroup, preventing cascading failures.
 
 ```mermaid
 flowchart TD
 Start(["IncomingMessage"]) --> CheckNetwork{"Network == WA?"}
 CheckNetwork --> |No| Ignore["Ignore non-WA"]
-CheckNetwork --> |Yes| DedupClaim["Dedup claim(wa_msg, msg.id)"]
+CheckNetwork --> |Yes| GetLock["Get per-conversation lock from WeakValueDictionary"]
+GetLock --> DedupClaim["Dedup claim(wa_msg, msg.id)"]
 DedupClaim --> Claimed{"Claimed?"}
 Claimed --> |No| Exit["Skip redelivery"]
 Claimed --> |Yes| ExtractText["Extract text body"]
@@ -161,8 +171,13 @@ KeepAlive --> RunTurn["TurnService.run_turn(...)"]
 RunTurn --> SendReply{"Reply exists?"}
 SendReply --> |Yes| SendWA["SendWAMessage with retry/backoff"]
 SendReply --> |No| Done["Mark done + release lease if needed"]
-SendWA --> Done
+SendWA --> RetryCheck{"Retryable error?"}
+RetryCheck --> |Yes| Backoff["Exponential backoff"]
+Backoff --> SendWA
+RetryCheck --> |No| Done
 ```
+
+**Updated** Enhanced retry logic now includes TransportError exception handling and additional retryable error codes (SERVER_DRAINING, REMOTE_ERROR). Per-conversation locks use WeakValueDictionary for automatic memory management.
 
 **Diagram sources**
 - [adapter.py:101-187](file://b3-qoder-backend/src/b3_backend/telecom/adapter.py#L101-L187)
@@ -241,7 +256,7 @@ MapErr --> |No| Ok["Success"]
 
 **Section sources**
 - [client.py:76-244](file://b3-qoder-backend/src/b3_backend/forward/client.py#L76-L244)
-- [test_forward_client.py:44-160](file://b3-qoder-backend/tests/unit/test_forward_client.py#L44-L160)
+- [test_forward_client.py:44-160](file://b3-qoder-backend/tests/unit/test_forward_client.py#L44-160)
 
 ### SseConsumer: Crash-Safe SSE Consumer
 Responsibilities:
@@ -366,18 +381,17 @@ External integrations:
 - [app.py:91-136](file://b3-qoder-backend/src/b3_backend/app.py#L91-L136)
 
 ## Performance Considerations
-- Per-conversation locking prevents head-of-line blocking across users while serializing turns for the same conversation.
-- Exponential backoff for retries reduces pressure on overloaded services and respects rate limits.
+- Per-conversation locking prevents head-of-line blocking across users while serializing turns for the same conversation. WeakValueDictionary ensures automatic cleanup of locks when conversations become idle.
+- Exponential backoff for retries reduces pressure on overloaded services and respects rate limits. Enhanced retry logic now covers TransportError exceptions and additional error codes.
 - SSE consumer uses durable cursors and deduplication to avoid redundant processing and ensure ordering.
 - Turn timeouts prevent long-running sessions from holding resources indefinitely.
 - Shared httpx.AsyncClient minimizes connection overhead across admin and forward paths.
-
-[No sources needed since this section provides general guidance]
+- Error containment within handler tasks prevents cascading failures across the application.
 
 ## Troubleshooting Guide
 Common issues and resolutions:
-- WhatsApp send failures due to outbound overflow or timeouts:
-  - Retries are applied with configured delays; check logs for retryable error codes and adjust send_retry_delays if needed.
+- WhatsApp send failures due to outbound overflow, timeouts, or transport errors:
+  - Retries are applied with configured delays for OutboundOverflowError, RequestTimeoutError, and TransportError exceptions. Check logs for retryable error codes including SERVER_DRAINING and REMOTE_ERROR, and adjust send_retry_delays if needed.
 - Qoder API 401 Unauthorized:
   - Token refresh is triggered automatically; verify token provider and SAT TTL settings.
 - Qoder API 429 Too Many Requests or 5xx Server Errors:
@@ -390,6 +404,8 @@ Common issues and resolutions:
   - Consumer reconnects with Last-Event-ID and performs gap-fill; ensure cursor persistence is working.
 - Handler failures in SSE:
   - Dedup lease released; event will be retried; inspect handler logic and database connectivity.
+- WeakValueDictionary cleanup issues:
+  - Per-conversation locks are automatically cleaned up when conversations become idle; verify that conversation keys remain consistent across message flows.
 
 **Section sources**
 - [adapter.py:149-187](file://b3-qoder-backend/src/b3_backend/telecom/adapter.py#L149-L187)
@@ -397,8 +413,7 @@ Common issues and resolutions:
 - [sse.py:74-129](file://b3-qoder-backend/src/b3_backend/forward/sse.py#L74-L129)
 - [test_forward_client.py:65-139](file://b3-qoder-backend/tests/unit/test_forward_client.py#L65-L139)
 - [test_sse_consumer.py:94-210](file://b3-qoder-backend/tests/unit/test_sse_consumer.py#L94-L210)
+- [test_whatsapp_adapter.py:236-264](file://b3-qoder-backend/tests/unit/test_whatsapp_adapter.py#L236-L264)
 
 ## Conclusion
-The communication layer provides a robust, durable, and scalable bridge between WhatsApp and the Qoder AI system. TelecomAdapter ensures reliable ingestion and delivery for WhatsApp messages, while TurnService orchestrates AI turns with proper session management. ForwardClient abstracts Qoder API interactions with strong retry and idempotency guarantees, and SseConsumer delivers crash-safe, ordered event processing. Together, these components implement clear routing patterns, comprehensive error handling, and resilient connection state management suitable for production workloads.
-
-[No sources needed since this section summarizes without analyzing specific files]
+The communication layer provides a robust, durable, and scalable bridge between WhatsApp and the Qoder AI system. TelecomAdapter ensures reliable ingestion and delivery for WhatsApp messages with enhanced error handling for TransportError exceptions and additional retryable error codes. The use of WeakValueDictionary for per-conversation locks provides automatic memory management while maintaining proper serialization. TurnService orchestrates AI turns with proper session management. ForwardClient abstracts Qoder API interactions with strong retry and idempotency guarantees, and SseConsumer delivers crash-safe, ordered event processing. Together, these components implement clear routing patterns, comprehensive error handling, and resilient connection state management suitable for production workloads.

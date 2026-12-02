@@ -237,3 +237,29 @@ async def test_submit_event_rejects_body_over_4mb_cap():
                 idempotency_key="msg-big",
             )
         assert route.call_count == 0  # rejected before any network call
+
+
+async def test_stream_relaxes_only_the_read_timeout():
+    # Live: the shared client's 5s default read timeout tore the stream down
+    # mid-turn whenever the agent was silent for a few seconds (ReadTimeout
+    # after 27s and 6s, then a lossless-but-slow reconnect).
+    tokens = FakeTokens()
+    async with httpx.AsyncClient() as http, respx.mock:
+        route = respx.get(f"{EVENTS_URL}/stream").mock(
+            return_value=httpx.Response(
+                200, text="data: {}\n\n", headers={"content-type": "text/event-stream"}
+            )
+        )
+        client = ForwardClient(
+            http, tokens, "https://api.qoder.com", retry_delays=(0.0,), sse_read_timeout=120.0
+        )
+        async with client.stream("idn_1", "s1", last_event_id="evt_1") as source:
+            assert source.response.status_code == 200
+        request = route.calls.last.request
+        assert request.headers["last-event-id"] == "evt_1"
+        assert request.extensions["timeout"] == {
+            "connect": 5.0,
+            "read": 120.0,
+            "write": 5.0,
+            "pool": 5.0,
+        }

@@ -1,22 +1,23 @@
 """Forward Realtime (Beta) WebSocket leg (§11 Voice Conversations).
 
-Verified against the architecture guide §11:
-- GET /realtime?conversation_id=conv_… (WebSocket), Bearer <Identity SAT>.
+Verified against the official docs (realtime/connect + create-conversation):
+- GET /realtime?conversation_id=conv_… (WebSocket), Bearer <PAT or Identity SAT>.
+- EVERY frame in both directions is {"version": "voice.realtime.v1",
+  "type": …, "payload": {…}}; business fields live inside payload.
 - Audio/text are sent only after voice.ready; a connection stays open up to
   60 minutes (the relay reconnects with a NEW conversation when it drops).
-- Uplink audio.append: PCM16, 16 kHz, mono, Base64. text.message up to 16 KiB.
-- Downlink audio.delta: PCM16, 24 kHz, mono, Base64, closed by audio.done;
-  transcript.delta/final (role, text); work.* background events; playback
-  receipts (started/ended/cancelled).
+- Uplink audio.append: payload.audio = PCM16, 16 kHz, mono, Base64; the
+  server detects voice activity (no commit event). text.message ≤ 16 KiB.
+- Downlink audio.delta: payload.audio = PCM16, 24 kHz, mono, Base64, closed
+  by audio.done; transcript.delta/final (payload.role/text); work.* events;
+  error events (payload.code/message).
+- Playback receipts: playback.started/ended/cancelled echo the audio event's
+  top-level work_id/announcement_id ({} when absent).
 - Interruption: client sends interrupt, or server sends playback.interrupt;
   either way playback stops and the queue is cleared.
-- Close: connection.close with request_id -> connection.closed, same id.
+- Close: connection.close (payload.request_id) -> connection.closed with the
+  same payload.request_id.
 - Frames are UTF-8 JSON text; a client message is up to 256 KiB.
-
-ASSUMPTION (contract lane must confirm): the JSON field keys inside frames
-(base64 under "audio", text under "text", "request_id"). §11 names the
-events and audio formats but not the field keys, and the official docs
-index (docs.qoder.com/llms.txt) has no realtime page yet.
 """
 
 import asyncio
@@ -34,6 +35,7 @@ logger = logging.getLogger(__name__)
 
 MAX_FRAME_BYTES = 256 * 1024  # §11 client message cap
 MAX_TEXT_BYTES = 16 * 1024  # §11 text.message cap
+PROTOCOL_VERSION = "voice.realtime.v1"  # required on every frame, both ways
 READY_TIMEOUT_SECONDS = 15.0
 CLOSE_TIMEOUT_SECONDS = 5.0
 
@@ -48,11 +50,19 @@ class RealtimeConnection:
     def __init__(self, ws) -> None:
         self._ws = ws
 
-    async def send(self, frame: dict) -> None:
+    async def send(self, kind: str, payload: dict | None = None) -> None:
+        """Send one client event wrapped in the required protocol envelope."""
+        frame = {"version": PROTOCOL_VERSION, "type": kind, "payload": payload or {}}
         data = json.dumps(frame)
         if len(data.encode("utf-8")) > MAX_FRAME_BYTES:
-            raise RealtimeError(f"client frame exceeds the 256 KiB cap ({frame.get('type')})")
+            raise RealtimeError(f"client frame exceeds the 256 KiB cap ({kind})")
         await self._ws.send(data)
+
+    @staticmethod
+    def payload(frame: dict) -> dict:
+        """Business fields of a server frame (always nested under payload)."""
+        payload = frame.get("payload")
+        return payload if isinstance(payload, dict) else {}
 
     async def receive(self) -> dict:
         """Next server frame; raises ConnectionClosed when the socket ends."""
@@ -75,27 +85,42 @@ class RealtimeConnection:
     async def append_audio(self, pcm16_16k: bytes) -> None:
         if pcm16_16k:
             await self.send(
-                {"type": "audio.append", "audio": base64.b64encode(pcm16_16k).decode("ascii")}
+                "audio.append", {"audio": base64.b64encode(pcm16_16k).decode("ascii")}
             )
 
     async def send_text(self, text: str) -> None:
         if len(text.encode("utf-8")) > MAX_TEXT_BYTES:
             raise RealtimeError("text.message exceeds the 16 KiB cap")
-        await self.send({"type": "text.message", "text": text})
+        await self.send("text.message", {"text": text})
 
     async def interrupt(self) -> None:
-        await self.send({"type": "interrupt"})
+        await self.send("interrupt")
+
+    async def playback_receipt(
+        self,
+        kind: str,
+        *,
+        work_id: str | None = None,
+        announcement_id: str | None = None,
+    ) -> None:
+        """playback.started/ended/cancelled; echo the audio event's identifiers."""
+        payload: dict = {}
+        if work_id is not None:
+            payload["work_id"] = work_id
+        if announcement_id is not None:
+            payload["announcement_id"] = announcement_id
+        await self.send(f"playback.{kind}", payload)
 
     async def close(self, request_id: str, timeout: float = CLOSE_TIMEOUT_SECONDS) -> None:
         """connection.close -> await connection.closed (same request_id)."""
         try:
-            await self.send({"type": "connection.close", "request_id": request_id})
+            await self.send("connection.close", {"request_id": request_id})
             async with asyncio.timeout(timeout):
                 while True:
                     frame = await self.receive()
                     if (
                         frame.get("type") == "connection.closed"
-                        and frame.get("request_id") == request_id
+                        and self.payload(frame).get("request_id") == request_id
                     ):
                         return
         except (ConnectionClosed, TimeoutError, RealtimeError):

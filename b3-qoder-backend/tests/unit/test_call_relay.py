@@ -130,7 +130,7 @@ def _service(settings, port: int, http: httpx.AsyncClient) -> VoiceCallService:
                 "qoder_model": "ultimate",
                 "qoder_api_base_url": f"http://127.0.0.1:{port}",
                 "call_audio_sample_rate": CALL_RATE,
-                "qoder_realtime_voice": "alloy",
+                "qoder_realtime_voice": "longanlingxin",
             }
         ),
         tokens,
@@ -152,6 +152,7 @@ def _b64(pcm: bytes) -> str:
 async def test_happy_path_relay_resampling_and_graceful_close(settings):
     uplink_frames: list[dict] = []
     close_frames: list[dict] = []
+    receipts: list[dict] = []
     completed_before = REGISTRY.get_sample_value(
         "b3_voice_calls_total", {"outcome": "completed"}
     ) or 0
@@ -160,18 +161,20 @@ async def test_happy_path_relay_resampling_and_graceful_close(settings):
         await ws.send(json.dumps({"type": "voice.ready"}))
         # One spoken reply: 2400 samples @24k -> ~800 samples @8k on the call.
         await ws.send(
-            json.dumps({"type": "audio.delta", "audio": _b64(_pcm(2400, 500))})
+            json.dumps({"type": "audio.delta", "payload": {"audio": _b64(_pcm(2400, 500))}})
         )
         await ws.send(json.dumps({"type": "audio.done"}))
         async for raw in ws:
             frame = json.loads(raw)
             if frame["type"] == "audio.append":
                 uplink_frames.append(frame)
+            elif frame["type"].startswith("playback."):
+                receipts.append(frame)
             elif frame["type"] == "connection.close":
                 close_frames.append(frame)
                 await ws.send(
                     json.dumps(
-                        {"type": "connection.closed", "request_id": frame["request_id"]}
+                        {"type": "connection.closed", "payload": {"request_id": frame["payload"]["request_id"]}}
                     )
                 )
                 return
@@ -190,7 +193,7 @@ async def test_happy_path_relay_resampling_and_graceful_close(settings):
                 # after the audio.done flush (soxr total output is exact).
                 def uplink_signal_seen() -> bool:
                     up = _samples(
-                        b"".join(base64.b64decode(f["audio"]) for f in uplink_frames)
+                        b"".join(base64.b64decode(f["payload"]["audio"]) for f in uplink_frames)
                     )
                     # soxr has filter latency: silence pushes the burst through.
                     return bool(np.count_nonzero(np.abs(up.astype(np.int32)) > 100) >= 1500)
@@ -212,13 +215,18 @@ async def test_happy_path_relay_resampling_and_graceful_close(settings):
     played = _samples(b"".join(call.sent))
     assert abs(len(played) - 800) <= 16
     assert np.count_nonzero(np.abs(played.astype(np.int32)) > 100) >= 700
-    # Uplink: 800 @8k -> ~1600 @16k of non-silence reached the server.
-    uplink = _samples(b"".join(base64.b64decode(f["audio"]) for f in uplink_frames))
+    # Uplink: 800 @8k -> ~1600 @16k of non-silence reached the server, in the
+    # official envelope (version + payload) -- top-level fields are rejected.
+    uplink = _samples(b"".join(base64.b64decode(f["payload"]["audio"]) for f in uplink_frames))
     assert np.count_nonzero(np.abs(uplink.astype(np.int32)) > 100) >= 1500
-    assert all(len(f["audio"]) <= 4 * 32000 for f in uplink_frames)  # chunked, b64 overhead
+    assert all(len(f["payload"]["audio"]) <= 4 * 32000 for f in uplink_frames)  # chunked
+    assert all(f["version"] == "voice.realtime.v1" for f in uplink_frames)
+    # Playback receipts: started before the first chunk, ended after audio.done.
+    assert [f["type"] for f in receipts] == ["playback.started", "playback.ended"]
+    assert all(f["payload"] == {} for f in receipts)  # no work/announcement ids
     # Graceful §11 close handshake happened before the call was closed.
     assert len(close_frames) == 1
-    assert close_frames[0]["request_id"].startswith("bye-call_1-")
+    assert close_frames[0]["payload"]["request_id"].startswith("bye-call_1-")
     assert REGISTRY.get_sample_value(
         "b3_voice_calls_total", {"outcome": "completed"}
     ) == completed_before + 1
@@ -228,7 +236,7 @@ async def test_playback_interrupt_clears_send_buffer(settings):
     async def handler(ws):
         await ws.send(json.dumps({"type": "voice.ready"}))
         await ws.send(
-            json.dumps({"type": "audio.delta", "audio": _b64(_pcm(2400, 500))})
+            json.dumps({"type": "audio.delta", "payload": {"audio": _b64(_pcm(2400, 500))}})
         )
         await ws.send(json.dumps({"type": "playback.interrupt"}))
         async for raw in ws:
@@ -236,7 +244,7 @@ async def test_playback_interrupt_clears_send_buffer(settings):
             if frame["type"] == "connection.close":
                 await ws.send(
                     json.dumps(
-                        {"type": "connection.closed", "request_id": frame["request_id"]}
+                        {"type": "connection.closed", "payload": {"request_id": frame["payload"]["request_id"]}}
                     )
                 )
                 return
@@ -264,11 +272,21 @@ async def test_playback_interrupt_clears_send_buffer(settings):
     assert call.closed == 1
 
 
-async def test_buffer_full_backpressure_retries_same_chunk(settings):
+async def test_error_frame_is_logged_and_call_continues(settings, caplog):
+    """Regression: invalid_event errors were silently dropped -> dead silence."""
+
     async def handler(ws):
         await ws.send(json.dumps({"type": "voice.ready"}))
         await ws.send(
-            json.dumps({"type": "audio.delta", "audio": _b64(_pcm(2400, 500))})
+            json.dumps(
+                {
+                    "type": "error",
+                    "payload": {"code": "invalid_event", "message": "bad frame"},
+                }
+            )
+        )
+        await ws.send(
+            json.dumps({"type": "audio.delta", "payload": {"audio": _b64(_pcm(2400, 500))}})
         )
         await ws.send(json.dumps({"type": "audio.done"}))
         async for raw in ws:
@@ -276,7 +294,51 @@ async def test_buffer_full_backpressure_retries_same_chunk(settings):
             if frame["type"] == "connection.close":
                 await ws.send(
                     json.dumps(
-                        {"type": "connection.closed", "request_id": frame["request_id"]}
+                        {
+                            "type": "connection.closed",
+                            "payload": {"request_id": frame["payload"]["request_id"]},
+                        }
+                    )
+                )
+                return
+
+    async with serve(handler, "127.0.0.1", 0) as server:
+        port = next(iter(server.sockets)).getsockname()[1]
+        call = FakeCall([_pcm(400, 300)])
+        async with httpx.AsyncClient() as http, respx.mock:
+            respx.post(
+                f"http://127.0.0.1:{port}/api/v1/forward/realtime/conversations"
+            ).mock(return_value=httpx.Response(201, json={"id": "conv_1"}))
+            service = _service(settings, port, http)
+
+            async def hangup_after_playback():
+                await _wait_until(lambda: call.played_bytes() >= 1584)
+                await call.hangup()
+
+            async with asyncio.TaskGroup() as tg:
+                tg.create_task(hangup_after_playback())
+                tg.create_task(
+                    asyncio.wait_for(service.run_call(call, external_id=CALLER), 10)  # pyright: ignore[reportArgumentType]
+                )
+
+    assert "invalid_event" in caplog.text  # surfaced, not swallowed
+    assert call.played_bytes() >= 1584  # non-fatal error: audio still played
+    assert call.closed == 1
+
+
+async def test_buffer_full_backpressure_retries_same_chunk(settings):
+    async def handler(ws):
+        await ws.send(json.dumps({"type": "voice.ready"}))
+        await ws.send(
+            json.dumps({"type": "audio.delta", "payload": {"audio": _b64(_pcm(2400, 500))}})
+        )
+        await ws.send(json.dumps({"type": "audio.done"}))
+        async for raw in ws:
+            frame = json.loads(raw)
+            if frame["type"] == "connection.close":
+                await ws.send(
+                    json.dumps(
+                        {"type": "connection.closed", "payload": {"request_id": frame["payload"]["request_id"]}}
                     )
                 )
                 return
@@ -310,14 +372,14 @@ async def test_send_call_closed_stops_relay_and_closes_call(settings):
     async def handler(ws):
         await ws.send(json.dumps({"type": "voice.ready"}))
         await ws.send(
-            json.dumps({"type": "audio.delta", "audio": _b64(_pcm(2400, 500))})
+            json.dumps({"type": "audio.delta", "payload": {"audio": _b64(_pcm(2400, 500))}})
         )
         async for raw in ws:
             frame = json.loads(raw)
             if frame["type"] == "connection.close":
                 await ws.send(
                     json.dumps(
-                        {"type": "connection.closed", "request_id": frame["request_id"]}
+                        {"type": "connection.closed", "payload": {"request_id": frame["payload"]["request_id"]}}
                     )
                 )
                 return
@@ -348,7 +410,7 @@ async def test_ws_drop_reconnects_with_a_new_conversation(settings):
             await ws.close(code=1011, reason="simulated drop")  # first leg dies
             return
         await ws.send(
-            json.dumps({"type": "audio.delta", "audio": _b64(_pcm(2400, 500))})
+            json.dumps({"type": "audio.delta", "payload": {"audio": _b64(_pcm(2400, 500))}})
         )
         await ws.send(json.dumps({"type": "audio.done"}))
         async for raw in ws:
@@ -356,7 +418,7 @@ async def test_ws_drop_reconnects_with_a_new_conversation(settings):
             if frame["type"] == "connection.close":
                 await ws.send(
                     json.dumps(
-                        {"type": "connection.closed", "request_id": frame["request_id"]}
+                        {"type": "connection.closed", "payload": {"request_id": frame["payload"]["request_id"]}}
                     )
                 )
                 return
@@ -407,7 +469,7 @@ async def test_ws_401_invalidates_sat_before_rollover(settings):
         paths.append(ws.request.path)
         await ws.send(json.dumps({"type": "voice.ready"}))
         await ws.send(
-            json.dumps({"type": "audio.delta", "audio": _b64(_pcm(2400, 500))})
+            json.dumps({"type": "audio.delta", "payload": {"audio": _b64(_pcm(2400, 500))}})
         )
         await ws.send(json.dumps({"type": "audio.done"}))
         async for raw in ws:
@@ -415,7 +477,7 @@ async def test_ws_401_invalidates_sat_before_rollover(settings):
             if frame["type"] == "connection.close":
                 await ws.send(
                     json.dumps(
-                        {"type": "connection.closed", "request_id": frame["request_id"]}
+                        {"type": "connection.closed", "payload": {"request_id": frame["payload"]["request_id"]}}
                     )
                 )
                 return
@@ -451,7 +513,7 @@ async def test_ws_401_invalidates_sat_before_rollover(settings):
                         "qoder_model": "ultimate",
                         "qoder_api_base_url": f"http://127.0.0.1:{port}",
                         "call_audio_sample_rate": CALL_RATE,
-                        "qoder_realtime_voice": "alloy",
+                        "qoder_realtime_voice": "longanlingxin",
                     }
                 ),
                 tokens,

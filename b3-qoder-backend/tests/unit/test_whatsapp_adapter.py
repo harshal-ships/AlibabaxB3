@@ -6,6 +6,7 @@ instead of being masked by mocks.
 """
 
 import asyncio
+import logging
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -23,7 +24,7 @@ from agentduet import (
 )
 
 from b3_backend.store.repos import DedupRepo
-from b3_backend.telecom.adapter import TelecomAdapter
+from b3_backend.telecom.adapter import WA_TEXT_MAX_CHARS, TelecomAdapter, _split_text
 
 SUBSCRIBER = "15550001111"
 SENDER = "628120000111"
@@ -194,6 +195,63 @@ async def test_reuses_session_id_adopts_participant_echoes_conversation(settings
     assert conversation == "conv_1"  # echoed, never built
 
 
+def _envelope(value: dict) -> dict:
+    """The FULL Meta webhook envelope AgentDuet actually delivers (live-verified)."""
+    return {
+        "object": "whatsapp_business_account",
+        "entry": [{"id": "waba_1", "changes": [{"field": "messages", "value": value}]}],
+    }
+
+
+async def test_webhook_envelope_text_is_processed(settings, session_maker):
+    # Regression: live "Hii" arrived as {object, entry} and was skipped because
+    # the parser only understood a bare message node.
+    turn = FakeTurn()
+    adapter, sm, session = _adapter(settings, session_maker, turn)
+    payload = _envelope(
+        {
+            "messaging_product": "whatsapp",
+            "messages": [
+                {"from": SENDER, "id": "wamid.1", "type": "text", "text": {"body": "Hii"}}
+            ],
+        }
+    )
+    async with asyncio.TaskGroup() as tg:
+        adapter.register_handlers(sm, tg)  # pyright: ignore[reportArgumentType]
+        await sm.handler(_msg("m1", payload=payload))
+    assert turn.calls == [(SENDER, "conv_1", "Hii", "m1")]
+    assert len(session.sent) == 1  # reply went out
+
+
+async def test_business_scoped_id_uses_recipient_field(settings, session_maker):
+    # AgentDuet team guidance: IN.… (business-scoped ID) must be addressed via
+    # "recipient"; "to" is for phone numbers only. IN.… through "to" is
+    # accepted by the server but never delivered (live WA silence).
+    turn = FakeTurn()
+    adapter, sm, session = _adapter(settings, session_maker, turn)
+    async with asyncio.TaskGroup() as tg:
+        adapter.register_handlers(sm, tg)  # pyright: ignore[reportArgumentType]
+        await sm.handler(_msg("m1", sender="IN.2099856304208917"))
+    outbound, _, _ = session.sent[0]
+    assert outbound.data["recipient"] == "IN.2099856304208917"
+    assert "to" not in outbound.data
+
+
+async def test_status_only_and_media_envelopes_are_skipped(settings, session_maker):
+    turn = FakeTurn()
+    adapter, sm, _ = _adapter(settings, session_maker, turn)
+    statuses = _envelope({"statuses": [{"id": "wamid.1", "status": "delivered"}]})
+    image = _envelope({"messages": [{"type": "image", "image": {"id": "x"}}]})
+    async with asyncio.TaskGroup() as tg:
+        adapter.register_handlers(sm, tg)  # pyright: ignore[reportArgumentType]
+        await sm.handler(_msg("m1", payload=statuses))
+        await sm.handler(_msg("m2", payload=image))
+    assert turn.calls == []
+    dedup = DedupRepo(session_maker)
+    assert await dedup.claim("wa_msg", "m1") is False  # acked (done), not retried
+    assert await dedup.claim("wa_msg", "m2") is False
+
+
 async def test_anonymous_participant_gets_fresh_session_id(settings, session_maker):
     adapter, sm, _ = _adapter(settings, session_maker, FakeTurn())
     async with asyncio.TaskGroup() as tg:
@@ -262,6 +320,70 @@ async def test_retryable_send_failures_resend_with_same_client_msg_id(
         await sm.handler(_msg("m1"))
     assert len(session.sent) == 2
     assert session.sent[0][1] == session.sent[1][1] == "wa-reply-m1"
+
+
+async def test_overlong_reply_is_split_into_wa_sized_messages(settings, session_maker):
+    # Live: Meta rejected one reply with 400 "Invalid message parameter"
+    # (REMOTE_ERROR inbox.BadRequest) after four short replies went through.
+    # Meta's text.body limit is 4096 chars; a longer reply becomes sequential
+    # messages, each with its own dedup key, all on the echoed conversation.
+    turn = FakeTurn(reply="a" * (WA_TEXT_MAX_CHARS + 1))
+    adapter, sm, session = _adapter(settings, session_maker, turn)
+    async with asyncio.TaskGroup() as tg:
+        adapter.register_handlers(sm, tg)  # pyright: ignore[reportArgumentType]
+        await sm.handler(_msg("m1"))
+    bodies = [outbound.data["text"]["body"] for outbound, _, _ in session.sent]
+    assert [len(body) for body in bodies] == [WA_TEXT_MAX_CHARS, 1]
+    assert [key for _, key, _ in session.sent] == ["wa-reply-m1-1", "wa-reply-m1-2"]
+    assert {conversation for _, _, conversation in session.sent} == {"conv_1"}
+
+
+def test_split_text_keeps_content_and_bounds():
+    para = "x" * 2500
+    text = f"{para}\n{para}\ntail"
+    parts = _split_text(text)
+    assert all(len(part) <= WA_TEXT_MAX_CHARS for part in parts)
+    # nothing lost, nothing duplicated: the parts reassemble the text
+    assert "\n".join(parts) == text
+    assert parts[0] == para  # split landed on the line boundary
+    # a single line over the limit is hard-cut
+    long = _split_text("y" * 9000)
+    assert [len(part) for part in long] == [4096, 4096, 808]
+    # short text is untouched; whitespace-only is nothing to send
+    assert _split_text("Hi\nthere") == ["Hi\nthere"]
+    assert _split_text("  \n\n ") == []
+    assert _split_text("") == []
+
+
+async def test_whitespace_only_reply_is_not_sent(settings, session_maker, caplog):
+    # Meta rejects an empty body; a blank reply is the empty-reply case.
+    adapter, sm, session = _adapter(settings, session_maker, FakeTurn(reply=" \n "))
+    async with asyncio.TaskGroup() as tg:
+        adapter.register_handlers(sm, tg)  # pyright: ignore[reportArgumentType]
+        with caplog.at_level(logging.WARNING):
+            await sm.handler(_msg("m1"))
+    assert session.sent == []
+    assert any("empty reply" in record.message for record in caplog.records)
+
+
+async def test_provider_rejection_logs_length_and_content(settings, session_maker, caplog):
+    # Live: "back-pressure: REMOTE_ERROR" gave no hint that Meta had rejected
+    # the body. The length and the provider content must be in the log.
+    adapter, sm, session = _adapter(settings, session_maker, FakeTurn(reply="Hmm"))
+    rejected = SendMessageResult(
+        success=False,
+        error_code=MessageErrorCode.REMOTE_ERROR,
+        error_content="{'code': 'inbox.BadRequest', 'message': 'Meta: Invalid message parameter'}",
+    )
+    session.send_effects = [rejected, rejected]  # delays=(0.0,): one retry, then terminal
+    async with asyncio.TaskGroup() as tg:  # contained, no ExceptionGroup
+        adapter.register_handlers(sm, tg)  # pyright: ignore[reportArgumentType]
+        with caplog.at_level(logging.WARNING):
+            await sm.handler(_msg("m1"))
+    text = " ".join(record.getMessage() for record in caplog.records)
+    assert "inbox.BadRequest" in text
+    assert "chars=3" in text and "preview='Hmm'" in text
+    assert await DedupRepo(session_maker).claim("wa_msg", "m1") is True  # lease released
 
 
 async def test_terminal_send_failure_releases_lease_without_crashing_server(

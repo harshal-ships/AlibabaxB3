@@ -4,6 +4,10 @@ from typing import Literal
 from pydantic import SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+# §11 (beta) preset voices for config.audio.output.voice; the API rejects
+# anything else with 400 invalid_voice (verified: create-conversation docs).
+_REALTIME_VOICES = {"longanqian", "longanlingxin", "longanlingxi", "longanxiaoxin", "longanlufeng"}
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
@@ -53,6 +57,10 @@ class Settings(BaseSettings):
     session_silence_window_seconds: int = 1800
     dedup_processing_stale_seconds: int = 300
     forward_turn_timeout_seconds: int = 300
+    # SSE stream silence tolerated before a reconnect (cursor-resumed, so a
+    # reconnect is lossless -- but it adds latency and warning noise). The
+    # shared httpx client's 5s default fired mid-turn on every quiet model call.
+    forward_sse_read_timeout_seconds: int = 120
 
     # §08 hourly usage reconciliation (Asia/Shanghai windows, admin SAT).
     usage_reconcile_enabled: bool = True
@@ -90,6 +98,27 @@ class Settings(BaseSettings):
     def _catchup_cap(cls, v: int) -> int:
         if not 1 <= v <= 744:
             raise ValueError("USAGE_RECONCILE_CATCHUP_HOURS must be 1..744 (API window cap)")
+        return v
+
+    @field_validator("forward_sse_read_timeout_seconds")
+    @classmethod
+    def _sse_read_timeout_floor(cls, v: int) -> int:
+        # Below ~30s we are back to reconnect churn on slow turns.
+        if v < 30:
+            raise ValueError("FORWARD_SSE_READ_TIMEOUT_SECONDS must be >= 30")
+        return v
+
+    @field_validator("qoder_realtime_voice", mode="before")
+    @classmethod
+    def _voice_preset(cls, v: object) -> object:
+        # empty .env value = unset -> server default voice (longanqian)
+        if isinstance(v, str) and not v.strip():
+            return None
+        if isinstance(v, str) and v not in _REALTIME_VOICES:
+            raise ValueError(
+                "QODER_REALTIME_VOICE must be a preset: "
+                f"{', '.join(sorted(_REALTIME_VOICES))} (or empty for the default)"
+            )
         return v
 
     @field_validator("qoder_pat", mode="before")

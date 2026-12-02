@@ -11,6 +11,8 @@ Verified against agentduet 1.1.0b13:
   inside session.keep_alive() so a turn longer than the 60s idle TTL keeps it.
 - Replies echo msg.conversation (never build one) and reuse ONE client_msg_id
   across re-sends so the server dedups.
+- Replies longer than Meta's 4096-char text limit are split into sequential
+  messages, keyed base-1, base-2, ... (each its own dedup key).
 - Retryable sends: OutboundOverflowError / RequestTimeoutError / TransportError
   exceptions and SendMessageResult failures with OUTBOUND_MSG_OVERFLOW /
   SERVER_DRAINING / REMOTE_ERROR -> backoff, same key.
@@ -56,13 +58,80 @@ _RETRYABLE_SEND_CODES = {
     MessageErrorCode.REMOTE_ERROR,
 }
 
+# Meta text message limit (official text-messages docs: text.body "Maximum
+# 4096 characters"). A longer body is a provider 400 that AgentDuet surfaces
+# as REMOTE_ERROR inbox.BadRequest "Meta: Invalid message parameter".
+WA_TEXT_MAX_CHARS = 4096
+
+
+def _split_text(text: str, limit: int = WA_TEXT_MAX_CHARS) -> list[str]:
+    """Greedy split on line boundaries; a longer line is hard-cut.
+
+    Concatenating the parts with "\n" reproduces the text. Whitespace-only
+    parts are dropped (Meta rejects an empty body); "" yields no parts.
+    """
+    parts: list[str] = []
+    current = ""
+    for line in text.split("\n"):
+        candidate = f"{current}\n{line}" if current else line
+        if len(candidate) <= limit:
+            current = candidate
+            continue
+        if current:
+            parts.append(current)
+            current = ""
+        while len(line) > limit:
+            parts.append(line[:limit])
+            line = line[limit:]
+        current = line
+    if current:
+        parts.append(current)
+    return [part for part in parts if part.strip()]
+
 
 def _wa_text(payload: dict) -> str | None:
-    """Text body from the raw WA webhook content node; None for other types."""
-    if payload.get("type") == "text":
-        text = (payload.get("text") or {}).get("body")
+    """Text body from the raw WA webhook payload; None for other types.
+
+    Live AgentDuet delivery is the FULL Meta webhook envelope
+    ({"object", "entry": [{"changes": [{"value": {"messages": [...]}}]}]});
+    a bare message node ({"type", "text"}) is accepted too. Status-only
+    deliveries (value.statuses, no messages) yield None.
+    """
+    node = payload
+    if "entry" in payload:
+        node = _first_wa_message(payload)
+        if node is None:
+            return None
+    if node.get("type") == "text":
+        text = (node.get("text") or {}).get("body")
         if isinstance(text, str) and text.strip():
             return text
+    return None
+
+
+def _first_wa_message(payload: dict) -> dict | None:
+    """First message node inside the Meta webhook envelope, if any."""
+    entries = payload.get("entry")
+    if not isinstance(entries, list):
+        return None
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        changes = entry.get("changes")
+        if not isinstance(changes, list):
+            continue
+        for change in changes:
+            if not isinstance(change, dict):
+                continue
+            value = change.get("value")
+            if not isinstance(value, dict):
+                continue
+            messages = value.get("messages")
+            if not isinstance(messages, list):
+                continue
+            for message in messages:
+                if isinstance(message, dict):
+                    return message
     return None
 
 
@@ -169,7 +238,14 @@ class TelecomAdapter:
             try:
                 text = _wa_text(msg.payload)
                 if text is None:
-                    logger.info("WA message %s has no text body; skipping", msg.id)
+                    # Log the shape so a skipped media message is tellable
+                    # from a text payload in an unexpected envelope.
+                    logger.info(
+                        "WA message %s has no text body (type=%r keys=%s); skipping",
+                        msg.id,
+                        msg.payload.get("type"),
+                        sorted(msg.payload)[:10],
+                    )
                 else:
                     session = await sm.open_session(
                         msg.session_id or new_session_id(),
@@ -189,8 +265,13 @@ class TelecomAdapter:
                             message_id=msg.id,
                             outreach=outreach,
                         )
-                        if reply:
+                        if reply.strip():
                             await self._send_reply(session, msg, reply)
+                        else:
+                            logger.warning(
+                                "WA message %s: turn completed with an empty reply; nothing sent",
+                                msg.id,
+                            )
             except Exception:
                 logger.exception("WA message %s failed; lease released for redelivery", msg.id)
                 await self._dedup.release("wa_msg", msg.id)
@@ -200,14 +281,28 @@ class TelecomAdapter:
     async def _send_reply(
         self, session: Session, msg: IncomingMessage, text: str, *, client_msg_id: str | None = None
     ) -> None:
-        # SAME key across re-sends of one logical message: server dedups.
-        client_msg_id = client_msg_id if client_msg_id is not None else f"wa-reply-{msg.id}"
+        # SAME key across re-sends of one logical message: server dedups. A
+        # split reply is several logical messages: each part gets its own key.
+        base = client_msg_id if client_msg_id is not None else f"wa-reply-{msg.id}"
+        parts = _split_text(text)
+        for index, part in enumerate(parts, start=1):
+            key = base if len(parts) == 1 else f"{base}-{index}"
+            await self._send_one(session, msg, part, key)
+
+    async def _send_one(
+        self, session: Session, msg: IncomingMessage, text: str, client_msg_id: str
+    ) -> None:
+        # Addressing (AgentDuet team guidance): phone-number recipients go in
+        # "to"; business-scoped IDs (e.g. IN.2099...) go in "recipient".
+        # Sending an IN.… value through "to" is accepted but never delivered.
+        address = msg.from_address.value
+        recipient_field = "to" if address.lstrip("+").isdigit() else "recipient"
         outbound = SendWAMessage(
             api_version=self._settings.wa_api_version,
             data={
                 "messaging_product": "whatsapp",
                 "type": "text",
-                "to": msg.from_address.value,
+                recipient_field: address,
                 "text": {"body": text},
             },
         )
@@ -225,14 +320,41 @@ class TelecomAdapter:
                 attempt += 1
                 continue
             if result.success:
+                # response_content carries the provider message id (wamid...):
+                # the handle for tracing delivery on the AgentDuet/Meta side.
+                logger.info(
+                    "WA reply sent for %s (client_msg_id=%s chars=%d response=%s)",
+                    msg.id,
+                    client_msg_id,
+                    len(text),
+                    str(result.response_content)[:300],
+                )
                 return
             if result.error_code in _RETRYABLE_SEND_CODES and attempt < len(
                 self._send_retry_delays
             ):
-                logger.warning("WA send %s back-pressure: %s", msg.id, result.error_code)
+                # REMOTE_ERROR is in this set because its outcome may be
+                # unknown; a provider 400 in the content is deterministic and
+                # the retries will fail the same way -- visible here, not hidden.
+                logger.warning(
+                    "WA send %s back-pressure: %s %s",
+                    msg.id,
+                    result.error_code,
+                    str(result.error_content)[:200],
+                )
                 await asyncio.sleep(self._send_retry_delays[attempt])
                 attempt += 1
                 continue
+            # Length + preview: the only variables a provider 400 can be about.
+            logger.warning(
+                "WA send %s rejected (chars=%d preview=%r): %s %s",
+                msg.id,
+                len(text),
+                text[:120],
+                result.error_code,
+                result.error_content,
+            )
             raise RuntimeError(
-                f"WA send failed for {msg.id}: {result.error_code} {result.error_content}"
+                f"WA send failed for {msg.id} ({len(text)} chars): "
+                f"{result.error_code} {result.error_content}"
             )

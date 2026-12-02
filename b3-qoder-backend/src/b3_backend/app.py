@@ -123,6 +123,7 @@ async def run(settings: Settings | None = None) -> None:
             tokens.identity_sat,
             settings.qoder_api_base_url,
             on_auth_error=tokens.invalidate,
+            sse_read_timeout=settings.forward_sse_read_timeout_seconds,
         )
         business = (
             BusinessClient(

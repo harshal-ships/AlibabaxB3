@@ -10,6 +10,13 @@
 - [test_token_revoke.py](file://b3-qoder-backend/tests/unit/test_token_revoke.py)
 </cite>
 
+## Update Summary
+**Changes Made**
+- Updated concurrency model section to document per-identity locks using WeakValueDictionary
+- Added new section explaining the improved locking strategy and its benefits
+- Updated architecture diagrams to reflect the new locking mechanism
+- Enhanced performance considerations with specific details about WeakValueDictionary behavior
+
 ## Table of Contents
 1. [Introduction](#introduction)
 2. [Project Structure](#project-structure)
@@ -18,8 +25,9 @@
 5. [Detailed Component Analysis](#detailed-component-analysis)
 6. [Dependency Analysis](#dependency-analysis)
 7. [Performance Considerations](#performance-considerations)
-8. [Troubleshooting Guide](#troubleshooting-guide)
-9. [Conclusion](#conclusion)
+8. [Concurrency Model](#concurrency-model)
+9. [Troubleshooting Guide](#troubleshooting-guide)
+10. [Conclusion](#conclusion)
 
 ## Introduction
 This document explains the Token Management system that issues and manages Service Account Tokens (SAT) for Qoder API authentication. It covers the full token lifecycle: creation, caching, automatic refresh near expiry, secure storage of metadata only, revocation, and cache invalidation. It also documents the token resolution flow, error handling for expired or invalid tokens, and performance and security considerations for distributed environments.
@@ -49,35 +57,35 @@ TM --> FR
 ```
 
 **Diagram sources**
-- [manager.py:50-179](file://b3-qoder-backend/src/b3_backend/tokens/manager.py#L50-L179)
-- [config.py:23-30](file://b3-qoder-backend/src/b3_backend/config.py#L23-L30)
+- [manager.py:59-225](file://b3-qoder-backend/src/b3_backend/tokens/manager.py#L59-L225)
+- [config.py:25-35](file://b3-qoder-backend/src/b3_backend/config.py#L25-L35)
 - [base.py:8-12](file://b3-qoder-backend/src/b3_backend/secrets/base.py#L8-L12)
-- [models.py:128-137](file://b3-qoder-backend/src/b3_backend/store/models.py#L128-L137)
+- [models.py:130-139](file://b3-qoder-backend/src/b3_backend/store/models.py#L130-L139)
 
 **Section sources**
-- [manager.py:1-179](file://b3-qoder-backend/src/b3_backend/tokens/manager.py#L1-L179)
-- [config.py:1-77](file://b3-qoder-backend/src/b3_backend/config.py#L1-L77)
+- [manager.py:1-225](file://b3-qoder-backend/src/b3_backend/tokens/manager.py#L1-L225)
+- [config.py:1-123](file://b3-qoder-backend/src/b3_backend/config.py#L1-L123)
 - [base.py:1-12](file://b3-qoder-backend/src/b3_backend/secrets/base.py#L1-L12)
-- [models.py:1-137](file://b3-qoder-backend/src/b3_backend/store/models.py#L1-L137)
+- [models.py:1-139](file://b3-qoder-backend/src/b3_backend/store/models.py#L1-L139)
 
 ## Core Components
-- TokenManager: In-process cache for one Administrator SAT and per-identity SATs. Handles issuance, caching, refresh skew, metadata persistence, invalidation, and revocation.
+- TokenManager: In-process cache for one Administrator SAT and per-identity SATs. Handles issuance, caching, refresh skew, metadata persistence, invalidation, and revocation with improved per-identity concurrency control.
 - Settings: Provides Qoder base URLs, TTL, refresh skew, and environment flags.
 - SecretsProvider: Abstraction to retrieve the SA key securely at runtime.
 - IssuedToken: Database model storing token metadata only; never the SAT string.
 
 Key responsibilities:
-- Admin SAT acquisition and caching.
-- Identity SAT acquisition per identity, using the SA key directly.
+- Admin SAT acquisition and caching with global serialization.
+- Identity SAT acquisition per identity, using the SA key directly with per-identity isolation.
 - Near-expiry refresh using configured skew.
 - Metadata-only persistence for auditability across restarts.
 - Cache invalidation on demand and after revocation.
 
 **Section sources**
-- [manager.py:28-179](file://b3-qoder-backend/src/b3_backend/tokens/manager.py#L28-L179)
-- [config.py:23-30](file://b3-qoder-backend/src/b3_backend/config.py#L23-L30)
+- [manager.py:59-225](file://b3-qoder-backend/src/b3_backend/tokens/manager.py#L59-L225)
+- [config.py:25-35](file://b3-qoder-backend/src/b3_backend/config.py#L25-L35)
 - [base.py:8-12](file://b3-qoder-backend/src/b3_backend/secrets/base.py#L8-L12)
-- [models.py:128-137](file://b3-qoder-backend/src/b3_backend/store/models.py#L128-L137)
+- [models.py:130-139](file://b3-qoder-backend/src/b3_backend/store/models.py#L130-L139)
 
 ## Architecture Overview
 The TokenManager coordinates with three upstream endpoints and two internal stores:
@@ -113,9 +121,9 @@ TM-->>Caller : identity SAT
 ```
 
 **Diagram sources**
-- [manager.py:66-125](file://b3-qoder-backend/src/b3_backend/tokens/manager.py#L66-L125)
-- [config.py:23-30](file://b3-qoder-backend/src/b3_backend/config.py#L23-L30)
-- [models.py:128-137](file://b3-qoder-backend/src/b3_backend/store/models.py#L128-L137)
+- [manager.py:90-166](file://b3-qoder-backend/src/b3_backend/tokens/manager.py#L90-L166)
+- [config.py:25-35](file://b3-qoder-backend/src/b3_backend/config.py#L25-L35)
+- [models.py:130-139](file://b3-qoder-backend/src/b3_backend/store/models.py#L130-L139)
 
 ## Detailed Component Analysis
 
@@ -123,7 +131,8 @@ TM-->>Caller : identity SAT
 TokenManager encapsulates all token operations. It maintains:
 - One cached Administrator SAT.
 - A dictionary of per-identity SATs keyed by identity ID.
-- An async lock to serialize issuance and refresh.
+- A global async lock for admin SAT serialization.
+- Per-identity async locks using WeakValueDictionary for improved concurrency.
 - Optional session factory to persist metadata.
 
 Lifecycle highlights:
@@ -144,6 +153,7 @@ class TokenManager {
 -_admin : _CachedToken?
 -_identities : dict
 -_lock : asyncio.Lock
+-_identity_locks : WeakValueDictionary
 +admin_sat() str
 +identity_sat(identity_id) str
 -_record_metadata(identity_id, body, expires_at) void
@@ -179,10 +189,10 @@ TokenManager --> IssuedToken : "persists metadata"
 ```
 
 **Diagram sources**
-- [manager.py:43-179](file://b3-qoder-backend/src/b3_backend/tokens/manager.py#L43-L179)
-- [config.py:23-30](file://b3-qoder-backend/src/b3_backend/config.py#L23-L30)
+- [manager.py:59-225](file://b3-qoder-backend/src/b3_backend/tokens/manager.py#L59-L225)
+- [config.py:25-35](file://b3-qoder-backend/src/b3_backend/config.py#L25-L35)
 - [base.py:8-12](file://b3-qoder-backend/src/b3_backend/secrets/base.py#L8-L12)
-- [models.py:128-137](file://b3-qoder-backend/src/b3_backend/store/models.py#L128-L137)
+- [models.py:130-139](file://b3-qoder-backend/src/b3_backend/store/models.py#L130-L139)
 
 #### Admin SAT Resolution Flow
 ```mermaid
@@ -199,13 +209,14 @@ CacheAdmin --> ReturnNew["Return new token"]
 ```
 
 **Diagram sources**
-- [manager.py:66-90](file://b3-qoder-backend/src/b3_backend/tokens/manager.py#L66-L90)
-- [config.py:23-30](file://b3-qoder-backend/src/b3_backend/config.py#L23-L30)
+- [manager.py:90-123](file://b3-qoder-backend/src/b3_backend/tokens/manager.py#L90-L123)
+- [config.py:25-35](file://b3-qoder-backend/src/b3_backend/config.py#L25-L35)
 
 #### Identity SAT Resolution Flow
 ```mermaid
 flowchart TD
-Start(["identity_sat(identity_id)"]) --> CheckCache["Check cached identity SAT<br/>and refresh skew"]
+Start(["identity_sat(identity_id)"]) --> GetLock["Get per-identity lock<br/>from WeakValueDictionary"]
+GetLock --> CheckCache["Check cached identity SAT<br/>and refresh skew"]
 CheckCache --> |Valid| ReturnCached["Return cached token"]
 CheckCache --> |Expired or missing| FetchSA["Fetch SA key from SecretsProvider"]
 FetchSA --> Issue["POST /forward/identities/{id}/service_account_tokens"]
@@ -218,8 +229,8 @@ CacheIdentity --> ReturnNew["Return new token"]
 ```
 
 **Diagram sources**
-- [manager.py:92-125](file://b3-qoder-backend/src/b3_backend/tokens/manager.py#L92-L125)
-- [models.py:128-137](file://b3-qoder-backend/src/b3_backend/store/models.py#L128-L137)
+- [manager.py:125-166](file://b3-qoder-backend/src/b3_backend/tokens/manager.py#L125-L166)
+- [models.py:130-139](file://b3-qoder-backend/src/b3_backend/store/models.py#L130-L139)
 
 #### Invalidate and Revoke Flows
 ```mermaid
@@ -239,7 +250,7 @@ MarkRevoked --> End2(["Done"])
 ```
 
 **Diagram sources**
-- [manager.py:144-179](file://b3-qoder-backend/src/b3_backend/tokens/manager.py#L144-L179)
+- [manager.py:185-225](file://b3-qoder-backend/src/b3_backend/tokens/manager.py#L185-L225)
 
 ### Configuration and Security
 - Settings define:
@@ -250,11 +261,11 @@ MarkRevoked --> End2(["Done"])
 - The manager never persists the SAT string; only metadata is stored.
 
 **Section sources**
-- [config.py:23-30](file://b3-qoder-backend/src/b3_backend/config.py#L23-L30)
-- [config.py:66-71](file://b3-qoder-backend/src/b3_backend/config.py#L66-L71)
+- [config.py:25-35](file://b3-qoder-backend/src/b3_backend/config.py#L25-L35)
+- [config.py:110-117](file://b3-qoder-backend/src/b3_backend/config.py#L110-L117)
 - [base.py:8-12](file://b3-qoder-backend/src/b3_backend/secrets/base.py#L8-L12)
-- [manager.py:24-25](file://b3-qoder-backend/src/b3_backend/tokens/manager.py#L24-L25)
-- [manager.py:127-143](file://b3-qoder-backend/src/b3_backend/tokens/manager.py#L127-L143)
+- [manager.py:33-34](file://b3-qoder-backend/src/b3_backend/tokens/manager.py#L33-L34)
+- [manager.py:168-184](file://b3-qoder-backend/src/b3_backend/tokens/manager.py#L168-L184)
 
 ### Data Models
 - IssuedToken stores:
@@ -265,7 +276,7 @@ MarkRevoked --> End2(["Done"])
 - The SAT string is never written to the database.
 
 **Section sources**
-- [models.py:128-137](file://b3-qoder-backend/src/b3_backend/store/models.py#L128-L137)
+- [models.py:130-139](file://b3-qoder-backend/src/b3_backend/store/models.py#L130-L139)
 
 ### Usage Patterns and Examples
 - Acquire an Administrator SAT:
@@ -273,7 +284,7 @@ MarkRevoked --> End2(["Done"])
 - Acquire an Identity SAT:
   - Call identity_sat(identity_id). If not cached or near expiry, it issues a per-identity SAT using the SA key, caches it, and records metadata.
 - Force refresh:
-  - Call invalidate(None) to drop admin and all identity caches, or invalidate(identity_id) to drop a specific identity’s cache.
+  - Call invalidate(None) to drop admin and all identity caches, or invalidate(identity_id) to drop a specific identity's cache.
 - Revoke a token:
   - Call revoke(auth_token_id, reason) to immediately invalidate the token upstream, evict matching cache entries, and mark metadata revoked.
 
@@ -282,12 +293,13 @@ Tests demonstrate:
 - Identity SAT issuance using the SA key and metadata persistence without storing the SAT string.
 - Invalidation forcing reissue.
 - Revocation calling the correct endpoint, evicting cache, and marking metadata.
+- Per-identity concurrency isolation preventing blocking between different users' token minting operations.
 
 **Section sources**
-- [test_token_manager.py:30-46](file://b3-qoder-backend/tests/unit/test_token_manager.py#L30-L46)
-- [test_token_manager.py:49-63](file://b3-qoder-backend/tests/unit/test_token_manager.py#L49-L63)
-- [test_token_manager.py:73-103](file://b3-qoder-backend/tests/unit/test_token_manager.py#L73-L103)
-- [test_token_manager.py:105-134](file://b3-qoder-backend/tests/unit/test_token_manager.py#L105-L134)
+- [test_token_manager.py:38-56](file://b3-qoder-backend/tests/unit/test_token_manager.py#L38-L56)
+- [test_token_manager.py:83-113](file://b3-qoder-backend/tests/unit/test_token_manager.py#L83-L113)
+- [test_token_manager.py:115-145](file://b3-qoder-backend/tests/unit/test_token_manager.py#L115-L145)
+- [test_token_manager.py:147-171](file://b3-qoder-backend/tests/unit/test_token_manager.py#L147-L171)
 - [test_token_revoke.py:21-49](file://b3-qoder-backend/tests/unit/test_token_revoke.py#L21-L49)
 - [test_token_revoke.py:52-67](file://b3-qoder-backend/tests/unit/test_token_revoke.py#L52-L67)
 
@@ -310,28 +322,81 @@ TM --> FR["Forward revoke"]
 ```
 
 **Diagram sources**
-- [manager.py:50-179](file://b3-qoder-backend/src/b3_backend/tokens/manager.py#L50-L179)
-- [config.py:23-30](file://b3-qoder-backend/src/b3_backend/config.py#L23-L30)
+- [manager.py:59-225](file://b3-qoder-backend/src/b3_backend/tokens/manager.py#L59-L225)
+- [config.py:25-35](file://b3-qoder-backend/src/b3_backend/config.py#L25-L35)
 - [base.py:8-12](file://b3-qoder-backend/src/b3_backend/secrets/base.py#L8-L12)
 
 **Section sources**
-- [manager.py:50-179](file://b3-qoder-backend/src/b3_backend/tokens/manager.py#L50-L179)
+- [manager.py:59-225](file://b3-qoder-backend/src/b3_backend/tokens/manager.py#L59-L225)
 
 ## Performance Considerations
 - In-process caching:
   - Single admin SAT and per-identity SATs are cached to minimize network calls.
   - Refresh skew reduces race conditions near expiry by refreshing early.
 - Concurrency control:
-  - Async lock serializes issuance and refresh to avoid duplicate requests under concurrent access.
+  - Global async lock serializes admin SAT issuance and refresh to avoid duplicate requests.
+  - **Per-identity locks using WeakValueDictionary**: Each identity has its own lock, preventing blocking between different users' token minting operations while maintaining backward compatibility.
+  - Weak values ensure locks automatically evaporate when no longer referenced, preventing memory leaks.
 - Memory usage:
   - SAT strings live only in process memory; no long-term persistence of sensitive values.
   - Per-identity dictionary scales with number of identities; ensure bounded identity sets in your deployment.
+  - WeakValueDictionary automatically cleans up locks when callers complete their operations.
 - Database writes:
   - Metadata persistence occurs only on successful issuance; keep sessions optional to avoid overhead if not needed.
 - Network efficiency:
   - Use configured TTL and refresh skew to balance freshness and request volume.
 
-[No sources needed since this section provides general guidance]
+## Concurrency Model
+
+### Per-Identity Locking Strategy
+
+**Updated** The TokenManager now implements a sophisticated per-identity locking mechanism using `WeakValueDictionary` to prevent blocking between different users' token minting operations while maintaining backward compatibility.
+
+#### Key Implementation Details
+
+1. **Global Admin Lock**: A single `asyncio.Lock()` protects admin SAT operations to prevent concurrent admin token issuance.
+
+2. **Per-Identity Locks**: Each identity gets its own lock stored in a `WeakValueDictionary[str, asyncio.Lock]`:
+   - Locks are created on-demand via `setdefault(identity_id, asyncio.Lock())`
+   - Weak references allow automatic cleanup when no callers hold the lock
+   - Different identities operate completely independently
+
+3. **Memory Efficiency**: 
+   - WeakValueDictionary ensures locks don't accumulate indefinitely
+   - Locks are automatically garbage collected when all referencing tasks complete
+   - No manual cleanup required for completed operations
+
+#### Concurrency Benefits
+
+```mermaid
+flowchart TD
+User1["User 1<br/>identity_1"] --> Lock1["Lock for identity_1"]
+User2["User 2<br/>identity_2"] --> Lock2["Lock for identity_2"]
+User3["User 3<br/>identity_3"] --> Lock3["Lock for identity_3"]
+Lock1 --> Mint1["Mint token for identity_1"]
+Lock2 --> Mint2["Mint token for identity_2"]
+Lock3 --> Mint3["Mint token for identity_3"]
+Mint1 --> Parallel["Parallel Execution"]
+Mint2 --> Parallel
+Mint3 --> Parallel
+Parallel --> Complete["All tokens minted concurrently"]
+```
+
+**Diagram sources**
+- [manager.py:73-76](file://b3-qoder-backend/src/b3_backend/tokens/manager.py#L73-L76)
+- [manager.py:126-127](file://b3-qoder-backend/src/b3_backend/tokens/manager.py#L126-L127)
+
+#### Backward Compatibility
+
+The implementation maintains full backward compatibility:
+- Existing code continues to work without modifications
+- The public API remains unchanged
+- Testing validates both concurrent access patterns and individual identity isolation
+
+**Section sources**
+- [manager.py:73-76](file://b3-qoder-backend/src/b3_backend/tokens/manager.py#L73-L76)
+- [manager.py:126-127](file://b3-qoder-backend/src/b3_backend/tokens/manager.py#L126-L127)
+- [test_token_manager.py:147-171](file://b3-qoder-backend/tests/unit/test_token_manager.py#L147-L171)
 
 ## Troubleshooting Guide
 Common errors and resolutions:
@@ -350,6 +415,9 @@ Common errors and resolutions:
 - Cache not refreshed:
   - Symptom: Stale token returned.
   - Action: Ensure refresh skew is configured; call invalidate() to force reissue.
+- Concurrent access issues:
+  - Symptom: Unexpected blocking or deadlocks between different identities.
+  - Action: Verify per-identity locking is working correctly; check for shared state outside the locking mechanism.
 
 Operational checks:
 - Confirm settings:
@@ -360,17 +428,18 @@ Operational checks:
   - Ensure SecretsProvider returns the SA key for "QODER_SA_KEY".
 - Metadata audit:
   - Query IssuedToken rows to verify issued_at, expires_at, and revoked_at fields.
+- Concurrency monitoring:
+  - Monitor memory usage for WeakValueDictionary growth.
+  - Track concurrent identity operations to ensure proper isolation.
 
 **Section sources**
-- [manager.py:28-30](file://b3-qoder-backend/src/b3_backend/tokens/manager.py#L28-L30)
-- [manager.py:83-89](file://b3-qoder-backend/src/b3_backend/tokens/manager.py#L83-L89)
-- [manager.py:109-125](file://b3-qoder-backend/src/b3_backend/tokens/manager.py#L109-L125)
-- [manager.py:152-179](file://b3-qoder-backend/src/b3_backend/tokens/manager.py#L152-L179)
-- [config.py:66-71](file://b3-qoder-backend/src/b3_backend/config.py#L66-L71)
+- [manager.py:37-39](file://b3-qoder-backend/src/b3_backend/tokens/manager.py#L37-L39)
+- [manager.py:116-123](file://b3-qoder-backend/src/b3_backend/tokens/manager.py#L116-L123)
+- [manager.py:150-166](file://b3-qoder-backend/src/b3_backend/tokens/manager.py#L150-L166)
+- [manager.py:212-225](file://b3-qoder-backend/src/b3_backend/tokens/manager.py#L212-L225)
+- [config.py:110-117](file://b3-qoder-backend/src/b3_backend/config.py#L110-L117)
 - [test_token_manager.py:65-71](file://b3-qoder-backend/tests/unit/test_token_manager.py#L65-L71)
 - [test_token_revoke.py:52-67](file://b3-qoder-backend/tests/unit/test_token_revoke.py#L52-L67)
 
 ## Conclusion
-The Token Management system provides a robust, secure, and efficient mechanism for acquiring, caching, refreshing, and revoking Qoder Service Account Tokens. It enforces strict separation between sensitive token values and auditable metadata, uses proactive refresh strategies to minimize failures, and exposes clear invalidation and revocation paths. Proper configuration of TTL and refresh skew, combined with secure secret handling, ensures reliable operation in both single-process and distributed deployments.
-
-[No sources needed since this section summarizes without analyzing specific files]
+The Token Management system provides a robust, secure, and efficient mechanism for acquiring, caching, refreshing, and revoking Qoder Service Account Tokens. With the introduction of per-identity locking using WeakValueDictionary, the system now offers improved concurrency performance while maintaining backward compatibility. The enhanced locking strategy prevents blocking between different users' token minting operations, ensuring optimal performance in high-concurrency scenarios. The system enforces strict separation between sensitive token values and auditable metadata, uses proactive refresh strategies to minimize failures, and exposes clear invalidation and revocation paths. Proper configuration of TTL and refresh skew, combined with secure secret handling, ensures reliable operation in both single-process and distributed deployments.

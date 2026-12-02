@@ -15,6 +15,9 @@ Verified contracts (architecture guide §06/§07/§12):
 - 409 while processing: SessionBusyError -> caller keeps 1 serial queue per
   session and sends after session.status_idle.
 - 409 identity_disabled / 400 budget exceeded: terminal for the turn.
+- The SSE stream request carries its OWN read timeout: the shared client's
+  default (5s) fires whenever the agent is silent for a few seconds, which
+  tore the stream down mid-turn (live: ReadTimeout after 27s and 6s).
 """
 
 import asyncio
@@ -33,6 +36,7 @@ logger = logging.getLogger(__name__)
 
 MAX_UPLOAD_BYTES = 500 * 1024 * 1024  # §10 hard upload limit (500 MiB)
 MAX_REQUEST_BYTES = 4 * 1024 * 1024  # §05 request body cap (4 MB)
+DEFAULT_SSE_READ_TIMEOUT = 120.0  # seconds of stream silence before reconnect
 
 
 class ForwardError(RuntimeError):
@@ -87,12 +91,14 @@ class ForwardClient:
         *,
         on_auth_error: Callable[[str], None] | None = None,
         retry_delays: tuple[float, ...] = (1.0, 2.0, 4.0),
+        sse_read_timeout: float = DEFAULT_SSE_READ_TIMEOUT,
     ) -> None:
         self._http = http
         self._token_provider = token_provider
         self._base = base_url.rstrip("/") + "/api/v1/forward"
         self._on_auth_error = on_auth_error
         self._retry_delays = retry_delays
+        self._sse_read_timeout = sse_read_timeout
 
     def refresh_auth(self, identity_id: str) -> None:
         """Drop the cached Identity SAT so the next request re-issues it."""
@@ -300,5 +306,7 @@ class ForwardClient:
             f"{self._base}/sessions/{session_id}/events/stream",
             headers=headers,
             params={"event_deltas[]": "agent.message"},
+            # Only READ is relaxed; connect/write/pool keep the client's 5s.
+            timeout=httpx.Timeout(5.0, read=self._sse_read_timeout),
         ) as source:
             yield source

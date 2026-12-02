@@ -1,0 +1,1 @@
+Outbound httpx/httpx-sse client and crash-safe SSE consumer that drive Qoder's /api/v1/forward REST + SSE API for session lifecycle, event submission, durable replay, one-turn orchestration, and the realtime WebSocket voice channel.

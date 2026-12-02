@@ -156,6 +156,9 @@ class VoiceCallService:
 
         async def downlink() -> None:
             down = PcmResampler(REALTIME_OUTPUT_RATE, call_rate)
+            # Active audio segment: (work_id, announcement_id) echoed in the
+            # playback receipts; None between segments.
+            seg: tuple[str | None, str | None] | None = None
             stop_task = asyncio.create_task(stop.wait())
             try:
                 while not ended.is_set():
@@ -175,23 +178,50 @@ class VoiceCallService:
                         # the outer loop rolls over to a new conversation.
                         return
                     kind = frame.get("type", "")
+                    payload = conn.payload(frame)
                     if kind == "audio.delta":
-                        pcm = base64.b64decode(frame.get("audio", ""))
+                        if seg is None:
+                            seg = (frame.get("work_id"), frame.get("announcement_id"))
+                            await conn.playback_receipt(
+                                "started", work_id=seg[0], announcement_id=seg[1]
+                            )
+                        pcm = base64.b64decode(payload.get("audio", ""))
                         await self._play(call, down.process(pcm), stop)
                     elif kind == "audio.done":
                         await self._play(call, down.flush(), stop)
                         down = PcmResampler(REALTIME_OUTPUT_RATE, call_rate)
+                        if seg is not None:
+                            # All chunks were handed to the call (send_audio
+                            # awaits with back-pressure): segment is played.
+                            await conn.playback_receipt(
+                                "ended", work_id=seg[0], announcement_id=seg[1]
+                            )
+                            seg = None
                     elif kind == "playback.interrupt":
                         # Caller spoke over the reply: drop queued playback.
                         with contextlib.suppress(CallClosedError):
                             await call.clear_send_audio_buffer()
                         down = PcmResampler(REALTIME_OUTPUT_RATE, call_rate)
+                        if seg is not None:
+                            await conn.playback_receipt(
+                                "cancelled", work_id=seg[0], announcement_id=seg[1]
+                            )
+                            seg = None
                     elif kind == "transcript.final":
                         logger.info(
                             "call %s transcript [%s]: %s",
                             call.id,
-                            frame.get("role"),
-                            frame.get("text"),
+                            payload.get("role"),
+                            payload.get("text"),
+                        )
+                    elif kind == "error":
+                        # Protocol/service error (e.g. invalid_event): surface
+                        # it instead of silently dropping the frame.
+                        logger.warning(
+                            "call %s realtime error %s: %s",
+                            call.id,
+                            payload.get("code"),
+                            payload.get("message"),
                         )
                     elif kind == "connection.closed":
                         return  # server ended this leg; outer loop rolls over

@@ -56,14 +56,14 @@ async def test_create_realtime_conversation_body_and_key():
         )
         client = _client(http, tokens)
         conv = await client.create_realtime_conversation(
-            "idn_1", "tmpl_1", voice="alloy", idempotency_key="call-c1-1"
+            "idn_1", "tmpl_1", voice="longanlingxin", idempotency_key="call-c1-1"
         )
         assert conv == "conv_1"
         request = route.calls[0].request
         assert json.loads(request.content) == {
             "identity_id": "idn_1",
             "template_id": "tmpl_1",
-            "config": {"audio": {"output": {"voice": "alloy"}}},
+            "config": {"audio": {"output": {"voice": "longanlingxin"}}},
         }
         assert request.headers["idempotency-key"] == "call-c1-1"
         assert request.headers["authorization"] == "Bearer sat-1"
@@ -98,11 +98,32 @@ async def test_frame_and_text_caps():
     ws = Recorder()
     conn = RealtimeConnection(ws)
     with pytest.raises(RealtimeError, match="256 KiB"):
-        await conn.send({"type": "audio.append", "audio": "x" * MAX_FRAME_BYTES})
+        await conn.send("audio.append", {"audio": "x" * MAX_FRAME_BYTES})
     with pytest.raises(RealtimeError, match="16 KiB"):
         await conn.send_text("y" * (16 * 1024 + 1))
     await conn.append_audio(b"")  # empty audio is a no-op, not a frame
     assert ws.frames == []
+
+
+async def test_playback_receipts_echo_identifiers():
+    class Recorder:
+        def __init__(self) -> None:
+            self.frames: list[dict] = []
+
+        async def send(self, data: str) -> None:
+            self.frames.append(json.loads(data))
+
+    rec = Recorder()
+    conn = RealtimeConnection(rec)
+    await conn.playback_receipt("started", work_id="w1", announcement_id="a1")
+    await conn.playback_receipt("ended")
+    assert rec.frames[0] == {
+        "version": "voice.realtime.v1",
+        "type": "playback.started",
+        "payload": {"work_id": "w1", "announcement_id": "a1"},
+    }
+    assert rec.frames[1]["type"] == "playback.ended"
+    assert rec.frames[1]["payload"] == {}  # no identifiers -> {}
 
 
 async def test_ws_ready_append_and_close_handshake():
@@ -119,7 +140,10 @@ async def test_ws_ready_append_and_close_handshake():
             if frame["type"] == "connection.close":
                 await ws.send(
                     json.dumps(
-                        {"type": "connection.closed", "request_id": frame["request_id"]}
+                        {
+                            "type": "connection.closed",
+                            "payload": {"request_id": frame["payload"]["request_id"]},
+                        }
                     )
                 )
                 return
@@ -138,9 +162,16 @@ async def test_ws_ready_append_and_close_handshake():
     assert request_info["path"] == "/api/v1/forward/realtime?conversation_id=conv_1"
     assert request_info["auth"] == "Bearer sat-1"
     append = seen[0]
+    # Official envelope: version + type + payload (top-level fields are rejected
+    # by the real server with an invalid_event error frame).
+    assert append["version"] == "voice.realtime.v1"
     assert append["type"] == "audio.append"
-    assert base64.b64decode(append["audio"]) == b"\x01\x02\x03\x04"
-    assert seen[1] == {"type": "connection.close", "request_id": "req-1"}
+    assert base64.b64decode(append["payload"]["audio"]) == b"\x01\x02\x03\x04"
+    assert seen[1] == {
+        "version": "voice.realtime.v1",
+        "type": "connection.close",
+        "payload": {"request_id": "req-1"},
+    }
 
 
 async def test_wait_ready_times_out_without_voice_ready():
