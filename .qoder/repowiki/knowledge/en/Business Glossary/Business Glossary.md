@@ -1,6 +1,7 @@
 ---
 kind: business_term
 name: Business Glossary
+slug: business_term
 category: business_term
 scope:
     - '**'

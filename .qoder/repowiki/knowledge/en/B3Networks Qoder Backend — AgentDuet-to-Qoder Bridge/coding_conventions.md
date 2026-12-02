@@ -1,0 +1,4 @@
+- Feature packages under `src/b3_backend/` expose a package-level `__init__.py` that re-exports public symbols instead of importing submodules directly.
+- Async I/O is consistently driven by `asyncio.run` at the entrypoint and `pytest-asyncio` auto mode for tests.
+- Configuration is loaded through `pydantic-settings` models consumed by each subsystem rather than raw `os.environ` reads.
+- Observability (logging, metrics, middleware) is registered centrally in `obs/` and applied once during app startup.

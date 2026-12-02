@@ -1,11 +1,8 @@
 ---
 kind: external_dependency
 name: AgentDuet — telecom channel layer (Telkomsel numbers, WhatsApp, voice, messaging)
-slug: agentduet
+slug: agentduet-telecom-channel-layer-telkomsel-numbers-whatsapp-voice-messaging
 category: external_dependency
-category_hints:
-    - vendor_identity
-    - client_constraint
 scope:
     - '**'
 ---

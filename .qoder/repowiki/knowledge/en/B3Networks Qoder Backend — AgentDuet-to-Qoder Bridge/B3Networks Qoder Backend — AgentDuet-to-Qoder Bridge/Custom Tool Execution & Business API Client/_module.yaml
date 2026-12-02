@@ -1,0 +1,9 @@
+schema_version: 1
+module_path: 383f80e1-f4ab-4e08-92ba-7e6b0889a511/7bedc91e-24db-4643-a332-62316d42d0f9
+title: Custom Tool Execution & Business API Client
+scope:
+    - b3-qoder-backend/src/b3_backend/tools/
+source_files: []
+depends_on: []
+related_to:
+    - path: 383f80e1-f4ab-4e08-92ba-7e6b0889a511/35e00831-15dc-4a94-b541-c9f0696e3c2b

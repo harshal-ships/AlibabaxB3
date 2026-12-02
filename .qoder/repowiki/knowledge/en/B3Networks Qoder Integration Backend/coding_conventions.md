@@ -1,3 +1,0 @@
-- Configuration is loaded once via pydantic-settings in `secrets/env.py` and read by all subsystems rather than passed as arguments.
-- Database access goes through typed repository classes in `store/repos.py` backed by async SQLAlchemy, never direct session usage.
-- Caller scoping is enforced by extracting a bearer token from the request context and propagating it through `BusinessClient` and tool executors.

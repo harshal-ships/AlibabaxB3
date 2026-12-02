@@ -1,0 +1,1 @@
+Outbound client and durable event pipeline that drives Qoder's /api/v1/forward REST + SSE API for session lifecycle, event submission, crash-safe replay, and one-turn orchestration.

@@ -1,1 +1,0 @@
-FastAPI + Uvicorn ASGI server, Pydantic v2 (`pydantic-settings` for env loading), SQLAlchemy async engine/sessionmaker, httpx for outbound HTTP, AgentDuet SDK, and MCP StreamableHTTPSessionManager.

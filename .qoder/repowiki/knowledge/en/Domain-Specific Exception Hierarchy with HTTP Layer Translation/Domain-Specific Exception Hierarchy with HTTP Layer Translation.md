@@ -1,16 +1,10 @@
 ---
 kind: error_handling
 name: Domain-Specific Exception Hierarchy with HTTP Layer Translation
+slug: error_handling
 category: error_handling
 scope:
     - '**'
-source_files:
-    - b3-qoder-backend/src/b3_backend/forward/client.py
-    - b3-qoder-backend/src/b3_backend/admin/client.py
-    - b3-qoder-backend/src/b3_backend/http_api/admin.py
-    - b3-qoder-backend/src/b3_backend/http_api/auth.py
-    - b3-qoder-backend/src/b3_backend/forward/sse.py
-    - b3-qoder-backend/src/b3_backend/config.py
 ---
 
 ## Approach

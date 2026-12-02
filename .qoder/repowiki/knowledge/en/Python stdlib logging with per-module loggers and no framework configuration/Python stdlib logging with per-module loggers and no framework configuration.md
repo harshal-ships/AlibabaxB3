@@ -1,18 +1,10 @@
 ---
 kind: logging_system
 name: Python stdlib logging with per-module loggers and no framework configuration
+slug: logging_system
 category: logging_system
 scope:
     - '**'
-source_files:
-    - b3-qoder-backend/src/b3_backend/app.py
-    - b3-qoder-backend/src/b3_backend/forward/client.py
-    - b3-qoder-backend/src/b3_backend/forward/handlers.py
-    - b3-qoder-backend/src/b3_backend/forward/sse.py
-    - b3-qoder-backend/src/b3_backend/forward/turn.py
-    - b3-qoder-backend/src/b3_backend/telecom/adapter.py
-    - b3-qoder-backend/src/b3_backend/tools/executor.py
-    - b3-qoder-backend/src/b3_backend/migrations/env.py
 ---
 
 ## What system/approach is used

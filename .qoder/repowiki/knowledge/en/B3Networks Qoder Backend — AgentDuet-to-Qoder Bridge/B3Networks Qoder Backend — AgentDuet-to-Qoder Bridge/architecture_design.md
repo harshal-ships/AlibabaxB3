@@ -1,0 +1,7 @@
+The `b3_backend` package is composed by `app.py` into one FastAPI/uvicorn process (`python -m b3_backend`) that owns a single `asyncio.TaskGroup` for the lifespan of all subsystems. Cross-child wiring follows these contracts:
+- `store_and_migrations` provides async SQLAlchemy models + typed repositories consumed uniformly by `forwarder`, `business_tools`, and `mcp_bridge` for identities, sessions, outbox, and usage state.
+- `tokens/manager.py` is the shared bearer-token source: `mcp_bridge.auth` validates incoming tokens against it, and `business_tools.executor` scopes tool calls per caller identity.
+- `http_api/auth.py` and `admin/client.py` are HTTP entry points used by the same process; `admin` talks to the B3 admin API while `forwarder` drives Qoder's `/api/v1/forward` REST+SSE endpoint.
+- `telecom.adapter` and `voice.resample` are channel-specific adapters plugged into AgentDuet, with `tools/business.py` exposing M3 agent capabilities (lookup_order/search_kb/send_whatsapp_message) through both the MCP bridge and the AgentDuet tool executor.
+- `secrets/env.py` centralises pydantic-settings loading so every child reads config from the same environment.
+- `obs/logging.py`, `obs/metrics.py`, and `obs/middleware.py` provide cross-cutting structlog logging and Prometheus metrics applied uniformly across HTTP, forward, and tool layers.

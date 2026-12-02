@@ -1,9 +1,0 @@
-schema_version: 1
-module_path: mcp_bridge
-title: MCP Bridge — Bearer-Authentic Streamable HTTP MCP Server
-scope:
-    - b3-qoder-backend/src/b3_backend/mcp_bridge/
-source_files: []
-depends_on: []
-related_to:
-    - path: business_tools

@@ -2,6 +2,7 @@
 
 <cite>
 **Referenced Files in This Document**
+- [Dockerfile](file://b3-qoder-backend/deploy/Dockerfile)
 - [app.py](file://b3-qoder-backend/src/b3_backend/app.py)
 - [config.py](file://b3-qoder-backend/src/b3_backend/config.py)
 - [__main__.py](file://b3-qoder-backend/src/b3_backend/__main__.py)
@@ -15,7 +16,18 @@
 - [env.py](file://b3-qoder-backend/src/b3_backend/secrets/env.py)
 - [pyproject.toml](file://b3-qoder-backend/pyproject.toml)
 - [test_app_health.py](file://b3-qoder-backend/tests/unit/test_app_health.py)
+- [logging.py](file://b3-qoder-backend/src/b3_backend/obs/logging.py)
+- [metrics.py](file://b3-qoder-backend/src/b3_backend/obs/metrics.py)
 </cite>
+
+## Update Summary
+**Changes Made**
+- Added comprehensive Docker containerization section with production-ready Dockerfile
+- Updated containerization guidance to include SQLite data persistence with volume mounting
+- Enhanced process management documentation covering graceful shutdown handling
+- Added health check configuration for container orchestration
+- Updated monitoring and observability section with Prometheus metrics endpoint
+- Expanded Kubernetes deployment examples with proper volume mounts and health checks
 
 ## Table of Contents
 1. [Introduction](#introduction)
@@ -30,7 +42,7 @@
 10. [Appendices](#appendices)
 
 ## Introduction
-This document provides production deployment and operations guidance for the B3 Networks Qoder Integration Backend. It covers containerization, orchestration, cloud deployment patterns, monitoring and observability, scaling, backup and recovery, disaster recovery, maintenance, security hardening, certificate management, network security, troubleshooting, log analysis, performance profiling, incident response runbooks, and capacity planning. The content is grounded in the repository’s configuration, application lifecycle, database setup, MCP bridge, admin API, token management, and secrets handling.
+This document provides production deployment and operations guidance for the B3 Networks Qoder Integration Backend. It covers containerization with Docker, orchestration with Kubernetes, cloud deployment patterns, monitoring and observability, scaling, backup and recovery, disaster recovery, maintenance, security hardening, certificate management, network security, troubleshooting, log analysis, performance profiling, incident response runbooks, and capacity planning. The content is grounded in the repository's configuration, application lifecycle, database setup, MCP bridge, admin API, token management, and secrets handling.
 
 ## Project Structure
 The backend is a FastAPI + Uvicorn service with:
@@ -41,6 +53,7 @@ The backend is a FastAPI + Uvicorn service with:
 - Admin API protected by bearer authentication.
 - Token manager for Qoder service account tokens.
 - Secrets provider abstraction (environment-based).
+- Production-ready Docker containerization with SQLite data persistence.
 
 ```mermaid
 graph TB
@@ -55,11 +68,17 @@ subgraph "Data"
 F["AsyncEngine<br/>build_engine()"]
 G["SessionMaker<br/>build_sessionmaker()"]
 H["Alembic Migrations"]
+I["SQLite Database<br/>/data/b3_backend.db"]
 end
 subgraph "External"
-I["Qoder APIs"]
-J["Business API"]
-K["Secrets Provider"]
+J["Qoder APIs"]
+K["Business API"]
+L["Secrets Provider"]
+end
+subgraph "Container"
+M["Docker Image<br/>python:3.12-slim"]
+N["Volume Mount<br/>/data"]
+O["Health Check<br/>/healthz"]
 end
 A --> B
 A --> D
@@ -67,10 +86,13 @@ A --> E
 B --> F
 F --> G
 G --> H
-A --> I
 A --> J
 A --> K
-C --> I
+A --> L
+C --> J
+M --> N
+N --> I
+O --> A
 ```
 
 **Diagram sources**
@@ -78,6 +100,7 @@ C --> I
 - [db.py:9-26](file://b3-qoder-backend/src/b3_backend/store/db.py#L9-L26)
 - [server.py:84-116](file://b3-qoder-backend/src/b3_backend/mcp_bridge/server.py#L84-L116)
 - [admin.py:20-78](file://b3-qoder-backend/src/b3_backend/http_api/admin.py#L20-L78)
+- [Dockerfile:1-33](file://b3-qoder-backend/deploy/Dockerfile#L1-L33)
 
 **Section sources**
 - [app.py:39-175](file://b3-qoder-backend/src/b3_backend/app.py#L39-L175)
@@ -106,12 +129,14 @@ C --> I
   - Service Account Token issuance, caching with skew-based refresh, metadata persistence, invalidation on auth errors, and revocation with audit trail.
 - Secrets:
   - Environment-backed provider with explicit overrides from settings.
+- Containerization:
+  - Production-ready Docker image with Python 3.12-slim base, uv dependency management, SQLite data persistence, and health checks.
 
 Operational implications:
-- Containerize a single-process service exposing HTTP on a configurable port.
+- Containerize a single-process service exposing HTTP on port 8080.
 - Use environment variables or secret managers to supply sensitive values.
 - Run migrations before starting the service.
-- Mount MCP only when business API is configured.
+- Mount SQLite data directory as a persistent volume.
 - Expose /healthz for liveness and readiness checks.
 
 **Section sources**
@@ -123,9 +148,10 @@ Operational implications:
 - [admin.py:20-78](file://b3-qoder-backend/src/b3_backend/http_api/admin.py#L20-L78)
 - [manager.py:50-179](file://b3-qoder-backend/src/b3_backend/tokens/manager.py#L50-L179)
 - [env.py:6-20](file://b3-qoder-backend/src/b3_backend/secrets/env.py#L6-L20)
+- [Dockerfile:1-33](file://b3-qoder-backend/deploy/Dockerfile#L1-L33)
 
 ## Architecture Overview
-The runtime composes an HTTP server, optional MCP sub-application, and a telecom worker within one process. The HTTP server exposes health and admin endpoints; MCP is conditionally mounted based on business API configuration. All outbound calls use a shared httpx client. Database access uses async SQLAlchemy with Alembic for schema evolution.
+The runtime composes an HTTP server, optional MCP sub-application, and a telecom worker within one process. The HTTP server exposes health and admin endpoints; MCP is conditionally mounted based on business API configuration. All outbound calls use a shared httpx client. Database access uses async SQLAlchemy with Alembic for schema evolution. The containerized deployment includes SQLite data persistence through volume mounting and built-in health checking.
 
 ```mermaid
 sequenceDiagram
@@ -135,11 +161,16 @@ participant App as "FastAPI App"
 participant Admin as "Admin Router"
 participant MCP as "MCP Bridge"
 participant DB as "SQLAlchemy Engine"
+participant SQLite as "SQLite Database"
 participant Qoder as "Qoder API"
 participant Business as "Business API"
+participant Docker as "Docker Health Check"
 Client->>Uvicorn : GET /healthz
 Uvicorn->>App : Route to healthz()
 App-->>Client : {"status" : "ok"}
+Docker->>Uvicorn : GET /healthz
+Uvicorn->>App : Route to healthz()
+App-->>Docker : {"status" : "ok"}
 Client->>Uvicorn : POST /admin/*
 Uvicorn->>App : Include router
 App->>Admin : Handle request
@@ -151,7 +182,8 @@ MCP->>Business : Call tools with scoped caller
 Business-->>MCP : Results
 MCP-->>Client : JSON responses
 App->>DB : Initialize engine/sessions
-DB-->>App : Ready
+DB->>SQLite : Connect with WAL mode
+SQLite-->>DB : Ready
 ```
 
 **Diagram sources**
@@ -159,6 +191,7 @@ DB-->>App : Ready
 - [admin.py:20-78](file://b3-qoder-backend/src/b3_backend/http_api/admin.py#L20-L78)
 - [server.py:84-116](file://b3-qoder-backend/src/b3_backend/mcp_bridge/server.py#L84-L116)
 - [db.py:9-26](file://b3-qoder-backend/src/b3_backend/store/db.py#L9-L26)
+- [Dockerfile:29-30](file://b3-qoder-backend/deploy/Dockerfile#L29-L30)
 
 ## Detailed Component Analysis
 
@@ -166,6 +199,7 @@ DB-->>App : Ready
 - The runner initializes the engine, sessions, dedup repo, and clears stale processing leases.
 - Signals SIGINT/SIGTERM are captured to trigger orderly shutdown.
 - HTTP server and telecom worker are started concurrently; shutdown stops HTTP intake and disconnects telecom links.
+- Graceful shutdown ensures in-flight requests complete before process termination.
 
 ```mermaid
 flowchart TD
@@ -190,6 +224,27 @@ Signal --> |No| Running
 **Section sources**
 - [app.py:72-175](file://b3-qoder-backend/src/b3_backend/app.py#L72-L175)
 
+### Containerization with Docker
+- **Base Image**: Uses `python:3.12-slim` for minimal footprint and security.
+- **Dependency Management**: Leverages `uv` for fast, reproducible dependency installation with bytecode compilation.
+- **Layer Optimization**: Dependencies installed first for better cache utilization.
+- **Security**: Runs as non-root user `app` with dedicated `/data` directory for SQLite persistence.
+- **Data Persistence**: SQLite database stored in `/data/b3_backend.db` with volume mounting support.
+- **Health Checking**: Built-in health check endpoint at `/healthz` with configurable intervals.
+- **Graceful Shutdown**: Schema migrations run first, then application starts with proper signal handling.
+
+Key features:
+- Multi-stage build with dependency caching
+- Non-root user execution for security
+- Persistent SQLite storage via volume mounts
+- Configurable health checks for container orchestration
+- Automatic schema migration on startup
+
+**Updated** Added comprehensive Docker containerization with production-ready configuration
+
+**Section sources**
+- [Dockerfile:1-33](file://b3-qoder-backend/deploy/Dockerfile#L1-L33)
+
 ### Configuration and Secrets
 - Settings define environment, logging level, database URL, secrets backend, Qoder endpoints, SAT TTL and refresh skew, admin token, HTTP host/port, MCP mount path, allowed hosts, business API toggle, session/dedup timeouts.
 - Validators enforce non-empty connector UUID, minimum admin token length, and SAT TTL bounds.
@@ -199,6 +254,7 @@ Operational notes:
 - Supply all required secrets via environment or secret manager.
 - For public deployments, configure MCP allowed hosts to prevent DNS rebinding.
 - Tune SAT TTL and refresh skew to balance token reuse and rotation frequency.
+- Default database URL points to SQLite in `/data` directory for containerized deployments.
 
 **Section sources**
 - [config.py:8-77](file://b3-qoder-backend/src/b3_backend/config.py#L8-L77)
@@ -214,6 +270,7 @@ Operational procedures:
 - Run migrations prior to starting the service.
 - For SQLite, prefer WAL mode and tune busy_timeout if needed.
 - For production, consider switching to a robust RDBMS and adjusting connection pooling accordingly.
+- In containers, migrations run automatically before application startup.
 
 **Section sources**
 - [db.py:9-26](file://b3-qoder-backend/src/b3_backend/store/db.py#L9-L26)
@@ -247,7 +304,7 @@ Operational considerations:
 - Monitor 502 responses from upstream admin operations.
 
 **Section sources**
-- [admin.py:20-78](file://b3-qoder-backend/src/b3_backend/http_api/admin.py#L20-L78)
+- [admin.py:20-78](file://b3-qoder-backend/src/b3_backend/http_api/admin.py#L20-78)
 
 ### Token Manager and Revocation
 - Issues Administrator SAT and per-identity SATs with caching and skew-based refresh.
@@ -308,84 +365,133 @@ Tokens --> Secrets
   - Keep process memory bounded; monitor GC pressure and long-running tasks; profile hot paths in forward and business tool calls.
 - Network:
   - Reuse httpx client connections; ensure upstream rate limits and circuit breakers are configured where applicable.
-
-[No sources needed since this section provides general guidance]
+- Container optimization:
+  - Use multi-stage builds and dependency caching for faster deployments.
+  - Right-size container resources based on actual usage patterns.
 
 ## Troubleshooting Guide
 Common issues and resolutions:
 - Startup failures:
   - Missing or invalid environment variables for required settings; check validators for admin token length and connector UUID.
   - Database connectivity errors; verify DATABASE_URL and migration status.
+  - Container permission issues; ensure proper file ownership for SQLite data directory.
 - Health checks failing:
   - Confirm /healthz responds with 200; test via ASGI transport or HTTP probe.
+  - Verify container health check configuration matches application port.
 - Admin API 502 errors:
   - Upstream admin operations failed; inspect logs and validate environment/model configuration.
 - MCP authentication errors:
   - Ensure allowed_hosts and transport security settings match deployment domain; verify auth context middleware is present.
 - Token errors:
   - Check SA key availability and upstream SAT exchange responses; review invalidation and revocation flows.
+- Data persistence issues:
+  - Verify SQLite volume mount permissions and WAL mode operation.
 
 Log analysis techniques:
 - Use structured logging library (structlog) to emit contextual fields; correlate logs by request/session identifiers.
 - Filter by log levels and component names; aggregate logs centrally.
+- Monitor container logs for startup and shutdown events.
 
 Performance profiling:
 - Profile Python code using standard profilers; focus on forward client calls, business tool execution, and database queries.
 - Monitor Prometheus metrics (library available) and integrate with your metrics stack.
+- Analyze container resource usage and optimize accordingly.
 
 Operational runbook snippets:
 - Verify environment variables and secrets resolution.
 - Run migrations against the target database.
 - Probe /healthz and /admin endpoints.
 - Inspect token cache and metadata tables for anomalies.
+- Check container health status and resource utilization.
 
 **Section sources**
 - [test_app_health.py:1-13](file://b3-qoder-backend/tests/unit/test_app_health.py#L1-L13)
 - [admin.py:20-78](file://b3-qoder-backend/src/b3_backend/http_api/admin.py#L20-L78)
 - [manager.py:50-179](file://b3-qoder-backend/src/b3_backend/tokens/manager.py#L50-L179)
 - [config.py:8-77](file://b3-qoder-backend/src/b3_backend/config.py#L8-L77)
+- [Dockerfile:29-30](file://b3-qoder-backend/deploy/Dockerfile#L29-L30)
 
 ## Conclusion
-The B3 Networks Qoder Integration Backend is designed for horizontal scalability, secure token handling, and flexible MCP integration. Production deployments should emphasize environment-driven configuration, robust migrations, strict MCP host restrictions, and careful tuning of timeouts and token lifetimes. Monitoring, structured logging, and clear operational runbooks will improve reliability and incident response.
-
-[No sources needed since this section summarizes without analyzing specific files]
+The B3 Networks Qoder Integration Backend is designed for horizontal scalability, secure token handling, and flexible MCP integration. Production deployments should emphasize environment-driven configuration, robust migrations, strict MCP host restrictions, and careful tuning of timeouts and token lifetimes. The containerized deployment provides SQLite data persistence, health checking, and graceful shutdown capabilities. Monitoring, structured logging, and clear operational runbooks will improve reliability and incident response.
 
 ## Appendices
 
 ### Containerization with Docker
-- Build a minimal image using the project’s Python version constraint and dependencies.
-- Copy the package built by hatchling into the image.
-- Set environment variables for all required settings and secrets.
-- Expose the configured HTTP port and run the console entrypoint.
+- **Build Process**:
+  - Use the provided Dockerfile in `deploy/` directory.
+  - Base image: `python:3.12-slim` with `uv` for dependency management.
+  - Multi-stage build with dependency caching for optimal performance.
+- **Configuration**:
+  - Set environment variables for all required settings and secrets.
+  - Configure `DATABASE_URL` to point to SQLite in `/data` directory.
+  - Expose port 8080 for HTTP traffic.
+- **Data Persistence**:
+  - Mount `/data` volume for SQLite database persistence.
+  - Database file: `/data/b3_backend.db`.
+  - Ensure proper file permissions for the `app` user.
+- **Health Checks**:
+  - Built-in health check endpoint at `/healthz`.
+  - Configurable health check intervals and timeouts.
+  - Returns `{"status": "ok"}` when healthy.
+- **Startup Sequence**:
+  - Schema migrations run first (`alembic upgrade head`).
+  - Application starts with proper signal handling.
+  - Graceful shutdown on SIGINT/SIGTERM signals.
 
-[No sources needed since this section provides general guidance]
+**Updated** Comprehensive Docker containerization with production-ready configuration
+
+**Section sources**
+- [Dockerfile:1-33](file://b3-qoder-backend/deploy/Dockerfile#L1-L33)
 
 ### Orchestration with Kubernetes
-- Deploy a Deployment with replicas scaled according to traffic.
-- Configure LivenessProbe and ReadinessProbe against /healthz.
-- Use ConfigMaps and Secrets for configuration and sensitive values.
-- Apply NetworkPolicies to restrict egress to Qoder and Business APIs.
-- Use HorizontalPodAutoscaler based on CPU/memory or custom metrics.
+- **Deployment Configuration**:
+  - Deploy a Deployment with replicas scaled according to traffic.
+  - Configure LivenessProbe and ReadinessProbe against `/healthz`.
+  - Use ConfigMaps and Secrets for configuration and sensitive values.
+  - Apply NetworkPolicies to restrict egress to Qoder and Business APIs.
+  - Use HorizontalPodAutoscaler based on CPU/memory or custom metrics.
+- **Volume Management**:
+  - Mount PersistentVolumeClaim for `/data` directory.
+  - Ensure proper storage class and backup policies.
+  - Configure volume permissions for the `app` user.
+- **Resource Allocation**:
+  - Set appropriate CPU and memory requests/limits.
+  - Configure pod disruption budgets for rolling updates.
+  - Monitor resource utilization and adjust quotas.
 
-[No sources needed since this section provides general guidance]
+**Updated** Enhanced Kubernetes deployment with volume mounts and health checks
+
+**Section sources**
+- [Dockerfile:21-30](file://b3-qoder-backend/deploy/Dockerfile#L21-L30)
 
 ### Cloud Platform Deployments
 - Use managed databases for production; update DATABASE_URL accordingly.
 - Store secrets in cloud secret managers; inject via environment variables.
 - Place the service behind a managed load balancer with TLS termination.
 - Enable access logs and centralized logging pipelines.
-
-[No sources needed since this section provides general guidance]
+- Configure auto-scaling based on traffic patterns.
+- Set up monitoring and alerting for critical metrics.
 
 ### Monitoring and Observability
-- Metrics:
+- **Metrics**:
   - The project declares prometheus-client; expose metrics endpoints via your framework or sidecar.
-- Logging:
+  - Custom metrics for HTTP requests, turns, voice calls, and reconciliation runs.
+  - Dedicated CollectorRegistry for deterministic testing.
+- **Logging**:
   - Use structlog for structured logs; include correlation IDs and component names.
-- Health:
-  - Rely on /healthz for liveness; implement readiness checks that validate database connectivity and upstream reachability.
+  - JSON-formatted logs for easy parsing and aggregation.
+  - Contextual logging with request/session identifiers.
+- **Health**:
+  - Rely on `/healthz` for liveness; implement readiness checks that validate database connectivity and upstream reachability.
+  - Built-in health checking for container orchestration.
+  - Configurable health check intervals and timeouts.
 
-[No sources needed since this section provides general guidance]
+**Updated** Enhanced monitoring with Prometheus metrics and structured logging
+
+**Section sources**
+- [logging.py:1-47](file://b3-qoder-backend/src/b3_backend/obs/logging.py#L1-L47)
+- [metrics.py:1-50](file://b3-qoder-backend/src/b3_backend/obs/metrics.py#L1-L50)
+- [app.py:68-82](file://b3-qoder-backend/src/b3_backend/app.py#L68-L82)
 
 ### Scaling Considerations
 - Horizontal scaling:
@@ -394,35 +500,53 @@ The B3 Networks Qoder Integration Backend is designed for horizontal scalability
   - Right-size CPU and memory; monitor GC and long-running tasks.
 - Performance tuning:
   - Adjust dedup stale window, forward turn timeout, and SAT TTL/refresh skew based on observed latency and error rates.
-
-[No sources needed since this section provides general guidance]
+- Container scaling:
+  - Scale horizontally with container orchestration platforms.
+  - Use horizontal pod autoscaling based on CPU/memory metrics.
+  - Configure pod anti-affinity for high availability.
 
 ### Backup and Recovery Procedures
-- Backups:
-  - Schedule regular backups of the database; for SQLite, ensure consistent snapshots while WAL is enabled.
-- Recovery:
+- **Backups**:
+  - Schedule regular backups of the SQLite database file at `/data/b3_backend.db`.
+  - Ensure consistent snapshots while WAL is enabled.
+  - Backup both database files and any associated metadata.
+- **Recovery**:
   - Restore the database, apply migrations, and restart the service.
-- Data integrity:
+  - Verify database integrity after restoration.
+  - Test recovery procedures regularly.
+- **Data Integrity**:
   - Verify token metadata and session records after recovery.
+  - Check WAL mode operation and database consistency.
 
-[No sources needed since this section provides general guidance]
+**Updated** Enhanced backup procedures for SQLite with WAL mode
+
+**Section sources**
+- [db.py:11-20](file://b3-qoder-backend/src/b3_backend/store/db.py#L11-L20)
+- [Dockerfile:24-26](file://b3-qoder-backend/deploy/Dockerfile#L24-L26)
 
 ### Disaster Recovery Planning
 - Define RPO/RTO targets aligned with business needs.
 - Maintain cross-region database replication and automated failover.
 - Test restoration procedures regularly; document rollback steps for migrations.
-
-[No sources needed since this section provides general guidance]
+- Plan for container orchestration platform failures.
+- Implement automated backup and recovery workflows.
 
 ### Maintenance Operations
 - Rolling updates:
-  - Update replicas incrementally; verify /healthz after each rollout.
+  - Update replicas incrementally; verify `/healthz` after each rollout.
 - Migration strategy:
   - Run migrations before deploying new versions; ensure backward compatibility.
+  - Automated migration execution in container startup.
 - Secret rotation:
   - Rotate SA keys and admin tokens; invalidate caches and revoke old tokens as needed.
+- Container maintenance:
+  - Regularly update base images and dependencies.
+  - Monitor container resource usage and optimize as needed.
 
-[No sources needed since this section provides general guidance]
+**Updated** Enhanced maintenance procedures for containerized deployments
+
+**Section sources**
+- [Dockerfile:32-33](file://b3-qoder-backend/deploy/Dockerfile#L32-L33)
 
 ### Security Hardening Practices
 - Certificate management:
@@ -430,26 +554,40 @@ The B3 Networks Qoder Integration Backend is designed for horizontal scalability
 - Network security:
   - Restrict egress to known endpoints; apply least-privilege IAM roles.
 - Authentication:
-  - Enforce bearer tokens for /admin; protect MCP with allowed hosts and transport security.
+  - Enforce bearer tokens for `/admin`; protect MCP with allowed hosts and transport security.
 - Secrets:
   - Never commit secrets; use environment variables or secret managers; validate strong tokens.
+- Container security:
+  - Run as non-root user (`app`).
+  - Use minimal base images and keep dependencies updated.
+  - Scan images for vulnerabilities regularly.
 
-[No sources needed since this section provides general guidance]
+**Updated** Enhanced security practices for containerized deployments
+
+**Section sources**
+- [Dockerfile:21-22](file://b3-qoder-backend/deploy/Dockerfile#L21-L22)
 
 ### Incident Response Runbooks
-- Symptom: High 5xx errors on /admin
+- Symptom: High 5xx errors on `/admin`
   - Validate environment/model configuration; check upstream admin API; inspect logs for AdminError details.
 - Symptom: MCP authentication failures
   - Verify allowed_hosts and transport security; confirm auth context middleware presence.
 - Symptom: Token issuance failures
   - Check SA key availability; review SAT exchange responses; invalidate caches and retry.
+- Symptom: Container health check failures
+  - Verify application startup sequence; check database connectivity; review container logs.
+- Symptom: Data persistence issues
+  - Check volume mount permissions; verify SQLite WAL mode; inspect database file integrity.
 
-[No sources needed since this section provides general guidance]
+**Updated** Enhanced incident response for containerized deployments
+
+**Section sources**
+- [Dockerfile:29-30](file://b3-qoder-backend/deploy/Dockerfile#L29-L30)
 
 ### Capacity Planning Guidelines
 - Estimate peak concurrent conversations and map to replica count.
 - Size CPU/memory based on profiling results and expected throughput.
 - Plan database capacity for read/write ratios and query complexity.
 - Monitor token refresh rates and adjust TTL/refresh skew to minimize upstream load.
-
-[No sources needed since this section provides general guidance]
+- Plan container resource allocation based on actual usage patterns.
+- Configure auto-scaling thresholds based on performance metrics.

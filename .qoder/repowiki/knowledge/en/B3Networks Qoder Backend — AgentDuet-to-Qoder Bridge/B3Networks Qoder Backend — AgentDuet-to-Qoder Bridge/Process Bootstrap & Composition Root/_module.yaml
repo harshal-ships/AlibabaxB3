@@ -1,0 +1,10 @@
+schema_version: 1
+module_path: 383f80e1-f4ab-4e08-92ba-7e6b0889a511/799ad051-ab01-4af0-a21a-387f7a757cfb
+title: Process Bootstrap & Composition Root
+scope:
+    - b3-qoder-backend/src/b3_backend/app.py
+    - b3-qoder-backend/src/b3_backend/config.py
+    - b3-qoder-backend/src/b3_backend/__main__.py
+source_files: []
+depends_on: []
+related_to: []

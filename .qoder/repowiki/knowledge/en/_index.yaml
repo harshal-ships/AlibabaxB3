@@ -3,37 +3,45 @@ schema_version: 1
 locale: en-US
 branch: main
 nodes_managed: true
-exported_at: "2026-12-02T08:10:27Z"
+exported_at: "2026-12-02T08:41:20Z"
 modules:
     "":
-        dir_name: B3Networks Qoder Integration Backend
-        title: B3Networks Qoder Integration Backend
+        dir_name: B3Networks Qoder Backend — AgentDuet-to-Qoder Bridge
+        title: B3Networks Qoder Backend — AgentDuet-to-Qoder Bridge
+        scope: []
+        source_files: []
+        children:
+            - 383f80e1-f4ab-4e08-92ba-7e6b0889a511
+        depends_on: []
+        related_to: []
+    383f80e1-f4ab-4e08-92ba-7e6b0889a511:
+        dir_name: B3Networks Qoder Backend — AgentDuet-to-Qoder Bridge
+        title: B3Networks Qoder Backend — AgentDuet-to-Qoder Bridge
         scope:
             - b3-qoder-backend/
             - .gitignore
             - B3Networks Qoder Integration Architecture.html
         source_files: []
         children:
-            - app_core
-            - business_tools
-            - forwarder
-            - mcp_bridge
-            - store_and_migrations
-            - tests
+            - 383f80e1-f4ab-4e08-92ba-7e6b0889a511/287bce75-08af-4863-a783-d9190dd18e8e
+            - 383f80e1-f4ab-4e08-92ba-7e6b0889a511/35e00831-15dc-4a94-b541-c9f0696e3c2b
+            - 383f80e1-f4ab-4e08-92ba-7e6b0889a511/5afa5c7f-d366-4883-986d-88a1391cc98f
+            - 383f80e1-f4ab-4e08-92ba-7e6b0889a511/799ad051-ab01-4af0-a21a-387f7a757cfb
+            - 383f80e1-f4ab-4e08-92ba-7e6b0889a511/7bedc91e-24db-4643-a332-62316d42d0f9
+            - 383f80e1-f4ab-4e08-92ba-7e6b0889a511/9b57c809-512b-4886-80f4-44abaf56177c
         depends_on: []
         related_to: []
-    app_core:
-        dir_name: Application Composition Root & Process Bootstrap
-        title: Application Composition Root & Process Bootstrap
+    383f80e1-f4ab-4e08-92ba-7e6b0889a511/5afa5c7f-d366-4883-986d-88a1391cc98f:
+        dir_name: Qoder Backend Test Suite (Unit, Contract & Shared Fixtures)
+        title: Qoder Backend Test Suite (Unit, Contract & Shared Fixtures)
         scope:
-            - b3-qoder-backend/src/b3_backend/app.py
-            - b3-qoder-backend/src/b3_backend/config.py
-            - b3-qoder-backend/src/b3_backend/__main__.py
+            - b3-qoder-backend/tests/
         source_files: []
         children: []
         depends_on: []
-        related_to: []
-    business_tools:
+        related_to:
+            - path: 383f80e1-f4ab-4e08-92ba-7e6b0889a511/287bce75-08af-4863-a783-d9190dd18e8e
+    383f80e1-f4ab-4e08-92ba-7e6b0889a511/7bedc91e-24db-4643-a332-62316d42d0f9:
         dir_name: Custom Tool Execution & Business API Client
         title: Custom Tool Execution & Business API Client
         scope:
@@ -42,19 +50,18 @@ modules:
         children: []
         depends_on: []
         related_to:
-            - path: forwarder
-            - path: mcp_bridge
-    forwarder:
-        dir_name: Qoder Forward Session & SSE Client
-        title: Qoder Forward Session & SSE Client
+            - path: 383f80e1-f4ab-4e08-92ba-7e6b0889a511/35e00831-15dc-4a94-b541-c9f0696e3c2b
+    383f80e1-f4ab-4e08-92ba-7e6b0889a511/9b57c809-512b-4886-80f4-44abaf56177c:
+        dir_name: Async SQLAlchemy Persistence Layer & Alembic Migrations
+        title: Async SQLAlchemy Persistence Layer & Alembic Migrations
         scope:
-            - b3-qoder-backend/src/b3_backend/forward/
+            - b3-qoder-backend/src/b3_backend/store/
+            - b3-qoder-backend/src/b3_backend/migrations/
         source_files: []
         children: []
         depends_on: []
-        related_to:
-            - path: business_tools
-    mcp_bridge:
+        related_to: []
+    383f80e1-f4ab-4e08-92ba-7e6b0889a511/35e00831-15dc-4a94-b541-c9f0696e3c2b:
         dir_name: MCP Bridge — Bearer-Authentic Streamable HTTP MCP Server
         title: MCP Bridge — Bearer-Authentic Streamable HTTP MCP Server
         scope:
@@ -63,22 +70,24 @@ modules:
         children: []
         depends_on: []
         related_to:
-            - path: business_tools
-    store_and_migrations:
-        dir_name: Async SQLAlchemy Store & Alembic Migrations
-        title: Async SQLAlchemy Store & Alembic Migrations
+            - path: 383f80e1-f4ab-4e08-92ba-7e6b0889a511/7bedc91e-24db-4643-a332-62316d42d0f9
+    383f80e1-f4ab-4e08-92ba-7e6b0889a511/287bce75-08af-4863-a783-d9190dd18e8e:
+        dir_name: Qoder Forward API Client & SSE Event Pipeline
+        title: Qoder Forward API Client & SSE Event Pipeline
         scope:
-            - b3-qoder-backend/src/b3_backend/store/
-            - b3-qoder-backend/src/b3_backend/migrations/
+            - b3-qoder-backend/src/b3_backend/forward/
         source_files: []
         children: []
         depends_on: []
-        related_to: []
-    tests:
-        dir_name: Qoder Backend Test Suite (Unit, Contract & Shared Fixtures)
-        title: Qoder Backend Test Suite (Unit, Contract & Shared Fixtures)
+        related_to:
+            - path: 383f80e1-f4ab-4e08-92ba-7e6b0889a511/5afa5c7f-d366-4883-986d-88a1391cc98f
+    383f80e1-f4ab-4e08-92ba-7e6b0889a511/799ad051-ab01-4af0-a21a-387f7a757cfb:
+        dir_name: Process Bootstrap & Composition Root
+        title: Process Bootstrap & Composition Root
         scope:
-            - b3-qoder-backend/tests/
+            - b3-qoder-backend/src/b3_backend/app.py
+            - b3-qoder-backend/src/b3_backend/config.py
+            - b3-qoder-backend/src/b3_backend/__main__.py
         source_files: []
         children: []
         depends_on: []

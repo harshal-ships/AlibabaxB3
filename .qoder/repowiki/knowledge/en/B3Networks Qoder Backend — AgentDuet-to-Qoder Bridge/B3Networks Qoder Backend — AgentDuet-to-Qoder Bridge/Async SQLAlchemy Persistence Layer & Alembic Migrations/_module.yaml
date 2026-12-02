@@ -1,0 +1,9 @@
+schema_version: 1
+module_path: 383f80e1-f4ab-4e08-92ba-7e6b0889a511/9b57c809-512b-4886-80f4-44abaf56177c
+title: Async SQLAlchemy Persistence Layer & Alembic Migrations
+scope:
+    - b3-qoder-backend/src/b3_backend/store/
+    - b3-qoder-backend/src/b3_backend/migrations/
+source_files: []
+depends_on: []
+related_to: []

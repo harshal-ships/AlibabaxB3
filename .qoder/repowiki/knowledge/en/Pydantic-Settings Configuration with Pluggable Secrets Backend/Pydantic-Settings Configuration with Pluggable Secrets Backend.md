@@ -1,16 +1,10 @@
 ---
 kind: configuration_system
 name: Pydantic-Settings Configuration with Pluggable Secrets Backend
+slug: configuration_system
 category: configuration_system
 scope:
     - '**'
-source_files:
-    - b3-qoder-backend/src/b3_backend/config.py
-    - b3-qoder-backend/src/b3_backend/secrets/base.py
-    - b3-qoder-backend/src/b3_backend/secrets/env.py
-    - b3-qoder-backend/.env.example
-    - b3-qoder-backend/pyproject.toml
-    - b3-qoder-backend/src/b3_backend/__main__.py
 ---
 
 ## What system/approach is used

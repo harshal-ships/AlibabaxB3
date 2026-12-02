@@ -1,13 +1,8 @@
 ---
 kind: external_dependency
 name: Qoder Cloud Agents — managed AI agent runtime used in Forward Mode
-slug: qoder-cloud-agents
+slug: qoder-cloud-agents-managed-ai-agent-runtime-used-in-forward-mode
 category: external_dependency
-category_hints:
-    - vendor_identity
-    - sdk_real_api
-    - framework_behavior
-    - auth_protocol
 scope:
     - '**'
 ---

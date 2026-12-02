@@ -1,12 +1,10 @@
 ---
 kind: dependency_management
 name: uv + Hatchling Python Dependency Management with Locked Transitive Resolution
+slug: dependency_management
 category: dependency_management
 scope:
     - '**'
-source_files:
-    - b3-qoder-backend/pyproject.toml
-    - b3-qoder-backend/uv.lock
 ---
 
 ## System / Approach

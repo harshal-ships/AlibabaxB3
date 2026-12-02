@@ -1,0 +1,9 @@
+schema_version: 1
+module_path: 383f80e1-f4ab-4e08-92ba-7e6b0889a511/287bce75-08af-4863-a783-d9190dd18e8e
+title: Qoder Forward API Client & SSE Event Pipeline
+scope:
+    - b3-qoder-backend/src/b3_backend/forward/
+source_files: []
+depends_on: []
+related_to:
+    - path: 383f80e1-f4ab-4e08-92ba-7e6b0889a511/5afa5c7f-d366-4883-986d-88a1391cc98f

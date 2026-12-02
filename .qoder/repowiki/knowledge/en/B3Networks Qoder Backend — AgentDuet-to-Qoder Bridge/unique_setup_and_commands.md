@@ -1,0 +1,1 @@
+`uv run b3-backend` starts the app; `alembic upgrade head` applies DB migrations; tests run via `pytest` with `RUN_CONTRACT=1` for real endpoint tests and `RUN_CHAOS=1` for toxiproxy fault injection.

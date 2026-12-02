@@ -1,9 +1,0 @@
-schema_version: 1
-module_path: store_and_migrations
-title: Async SQLAlchemy Store & Alembic Migrations
-scope:
-    - b3-qoder-backend/src/b3_backend/store/
-    - b3-qoder-backend/src/b3_backend/migrations/
-source_files: []
-depends_on: []
-related_to: []

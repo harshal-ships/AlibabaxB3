@@ -1,1 +1,0 @@
-Python backend that bridges B3Networks AgentDuet channels (WhatsApp/telecom) to Qoder Cloud agents via a forward SSE client, MCP bridge, and scoped business tools.

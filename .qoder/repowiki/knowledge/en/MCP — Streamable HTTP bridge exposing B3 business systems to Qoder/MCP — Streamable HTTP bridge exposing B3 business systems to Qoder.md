@@ -1,10 +1,8 @@
 ---
 kind: external_dependency
 name: MCP — Streamable HTTP bridge exposing B3 business systems to Qoder
-slug: mcp
+slug: mcp-streamable-http-bridge-exposing-b3-business-systems-to-qoder
 category: external_dependency
-category_hints:
-    - framework_behavior
 scope:
     - '**'
 ---

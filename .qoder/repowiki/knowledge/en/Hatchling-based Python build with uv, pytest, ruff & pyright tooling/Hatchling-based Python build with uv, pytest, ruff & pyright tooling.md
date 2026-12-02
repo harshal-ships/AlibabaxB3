@@ -1,15 +1,10 @@
 ---
 kind: build_system
 name: Hatchling-based Python build with uv, pytest, ruff & pyright tooling
+slug: build_system
 category: build_system
 scope:
     - '**'
-source_files:
-    - b3-qoder-backend/pyproject.toml
-    - b3-qoder-backend/uv.lock
-    - b3-qoder-backend/alembic.ini
-    - b3-qoder-backend/src/b3_backend/migrations/env.py
-    - b3-qoder-backend/src/b3_backend/migrations/script.py.mako
 ---
 
 ## Build System Overview

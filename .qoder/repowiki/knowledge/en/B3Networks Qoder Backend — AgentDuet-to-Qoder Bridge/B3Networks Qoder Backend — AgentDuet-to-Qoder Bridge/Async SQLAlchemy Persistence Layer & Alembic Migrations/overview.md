@@ -1,0 +1,1 @@
+Provides the async SQLAlchemy ORM models, typed repository classes with transactional business invariants, and hand-authored Alembic migrations for identities, sessions, dedup, cursors, outbox, usage, and tokens.
