@@ -55,6 +55,12 @@ class Settings(BaseSettings):
     usage_reconcile_enabled: bool = True
     usage_reconcile_catchup_hours: int = 24
 
+    @field_validator("call_audio_sample_rate", mode="before")
+    @classmethod
+    def _sample_rate_int(cls, v: object) -> object:
+        # env/.env values arrive as strings; int Literals don't coerce them.
+        return int(v) if isinstance(v, str) else v
+
     @field_validator("agentduet_connector_uuid")
     @classmethod
     def _connector_uuid_nonempty(cls, v: str) -> str:

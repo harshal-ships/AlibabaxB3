@@ -44,6 +44,8 @@ deploy/Dockerfile   production image
 
 ## Quickstart (local)
 
+Full walkthrough (credentials, where to get them, first tests): **[SETUP.md](SETUP.md)**.
+
 ```bash
 cd b3-qoder-backend
 uv sync                          # creates .venv from uv.lock (Python 3.12)
