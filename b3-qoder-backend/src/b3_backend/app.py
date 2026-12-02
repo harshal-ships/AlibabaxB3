@@ -16,11 +16,13 @@ from fastapi import Depends, FastAPI
 
 from b3_backend.admin.client import AdminClient
 from b3_backend.config import Settings, get_settings
+from b3_backend.forward.client import ForwardClient
+from b3_backend.forward.turn import TurnService
 from b3_backend.http_api.admin import build_admin_router
 from b3_backend.http_api.auth import require_bearer
 from b3_backend.secrets.env import EnvSecretsProvider
 from b3_backend.store.db import build_engine, build_sessionmaker
-from b3_backend.store.repos import DedupRepo, MappingRepo
+from b3_backend.store.repos import CursorRepo, DedupRepo, MappingRepo
 from b3_backend.telecom.adapter import TelecomAdapter
 from b3_backend.tokens.manager import SA_KEY_SECRET, TokenManager
 
@@ -53,7 +55,6 @@ async def run(settings: Settings | None = None) -> None:
     recovered = await dedup.reset_processing()
     logger.info("startup: cleared %d processing leases from previous run", recovered)
 
-    telecom = TelecomAdapter(settings)
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
@@ -65,13 +66,22 @@ async def run(settings: Settings | None = None) -> None:
 
     servers: list[_Server] = []
 
-    async def _serve_http() -> None:
-        try:
-            async with httpx.AsyncClient() as http:
-                tokens = TokenManager(http, EnvSecretsProvider(overrides), settings, sessions)
-                admin = AdminClient(
-                    http, tokens, MappingRepo(sessions), settings.qoder_api_base_url
-                )
+    # One httpx client shared by the admin API and the AgentDuet->Forward path.
+    async with httpx.AsyncClient() as http:
+        tokens = TokenManager(http, EnvSecretsProvider(overrides), settings, sessions)
+        mapping = MappingRepo(sessions)
+        admin = AdminClient(http, tokens, mapping, settings.qoder_api_base_url)
+        forward = ForwardClient(
+            http,
+            tokens.identity_sat,
+            settings.qoder_api_base_url,
+            on_auth_error=tokens.invalidate,
+        )
+        turn = TurnService(admin, forward, mapping, dedup, CursorRepo(sessions), settings)
+        telecom = TelecomAdapter(settings, turn=turn, dedup=dedup)
+
+        async def _serve_http() -> None:
+            try:
                 api = build_app()
                 api.include_router(
                     build_admin_router(admin, settings),
@@ -84,23 +94,23 @@ async def run(settings: Settings | None = None) -> None:
                 if stop.is_set():  # signal arrived before the server existed
                     server.should_exit = True
                 await server.serve()
+            finally:
+                stop.set()  # HTTP exiting for any reason also unwinds the watcher
+
+        async def _watch_shutdown() -> None:
+            await stop.wait()
+            logger.info("shutdown: stopping HTTP intake and AgentDuet link")
+            for server in servers:
+                server.should_exit = True
+            await telecom.shutdown()
+
+        try:
+            async with asyncio.TaskGroup() as tg:
+                tg.create_task(_serve_http(), name="http")
+                tg.create_task(telecom.run(tg), name="telecom")
+                tg.create_task(_watch_shutdown(), name="shutdown-watch")
+                # M5: usage reconciliation job.
         finally:
-            stop.set()  # HTTP exiting for any reason also unwinds the watcher
-
-    async def _watch_shutdown() -> None:
-        await stop.wait()
-        logger.info("shutdown: stopping HTTP intake and AgentDuet link")
-        for server in servers:
-            server.should_exit = True
-        await telecom.shutdown()
-
-    try:
-        async with asyncio.TaskGroup() as tg:
-            tg.create_task(_serve_http(), name="http")
-            tg.create_task(telecom.run(tg), name="telecom")
-            tg.create_task(_watch_shutdown(), name="shutdown-watch")
-            # M1+: per-session SSE supervisor; M5: usage reconciliation job.
-    finally:
-        for sig in (signal.SIGINT, signal.SIGTERM):
-            loop.remove_signal_handler(sig)
-        await engine.dispose()
+            for sig in (signal.SIGINT, signal.SIGTERM):
+                loop.remove_signal_handler(sig)
+    await engine.dispose()

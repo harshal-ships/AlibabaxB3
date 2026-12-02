@@ -18,6 +18,7 @@ class Settings(BaseSettings):
     agentduet_connector_uuid: str
     agentduet_base_url: str | None = None
     call_audio_sample_rate: Literal[8000, 16000, 24000] = 16000
+    wa_api_version: str = "v23.0"
 
     qoder_sa_key: SecretStr | None = None
     qoder_api_base_url: str = "https://api.qoder.com"
@@ -35,6 +36,7 @@ class Settings(BaseSettings):
 
     session_silence_window_seconds: int = 1800
     dedup_processing_stale_seconds: int = 300
+    forward_turn_timeout_seconds: int = 300
 
     @field_validator("agentduet_connector_uuid")
     @classmethod

@@ -1,24 +1,72 @@
+"""AgentDuet edge: WA inbound dispatch + reply delivery (M2).
+
+Verified against agentduet 1.1.0b13:
+- on_incoming_message handlers are drained by a SINGLE FIFO worker: a slow
+  async handler delays later messages. The handler here only dispatches a
+  per-conversation task into the shared TaskGroup and returns immediately,
+  so users never head-of-line-block each other.
+- Delivery is at-least-once: dedup by IncomingMessage.id.
+- open_session(msg.session_id or new_session_id(), msg.subscriber_id,
+  participant=msg.from_address) adopts the participant's slot; the turn runs
+  inside session.keep_alive() so a turn longer than the 60s idle TTL keeps it.
+- Replies echo msg.conversation (never build one) and reuse ONE client_msg_id
+  across re-sends so the server dedups.
+- Retryable sends: OutboundOverflowError / RequestTimeoutError exceptions and
+  SendMessageResult failures with OUTBOUND_MSG_OVERFLOW -> backoff, same key.
+"""
+
 import asyncio
 import logging
 
-from agentduet import CallAudioConfig, SessionManager, SessionManagerConfig
+from agentduet import (
+    CallAudioConfig,
+    IncomingMessage,
+    MessageErrorCode,
+    Network,
+    OutboundOverflowError,
+    RequestTimeoutError,
+    SendWAMessage,
+    Session,
+    SessionManager,
+    SessionManagerConfig,
+    new_session_id,
+)
 
 from b3_backend.config import Settings
+from b3_backend.forward.turn import TurnService
+from b3_backend.store.repos import DedupRepo
 
 logger = logging.getLogger(__name__)
 
+_RETRYABLE_SEND_CODES = {MessageErrorCode.OUTBOUND_MSG_OVERFLOW}
+
+
+def _wa_text(payload: dict) -> str | None:
+    """Text body from the raw WA webhook content node; None for other types."""
+    if payload.get("type") == "text":
+        text = (payload.get("text") or {}).get("body")
+        if isinstance(text, str) and text.strip():
+            return text
+    return None
+
 
 class TelecomAdapter:
-    """AgentDuet edge. Lifecycle is structural: no code path exposes bare start().
+    """Lifecycle is structural: no code path exposes bare start().
 
     - async with connects (__aenter__); handlers registered BEFORE delivery.
     - run_forever(install_signal_handlers=False): app.py owns unified shutdown
-      alongside uvicorn (locked fix #4; kwarg verified against 1.1.0b13 README).
-    - Handlers do cheap work inline (dedup claim, process_call within 10s)
-      and spawn slow work into the shared TaskGroup.
+      alongside uvicorn (locked fix #4; kwarg verified against 1.1.0b13).
     """
 
-    def __init__(self, settings: Settings) -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        *,
+        turn: TurnService | None = None,
+        dedup: DedupRepo | None = None,
+        send_retry_delays: tuple[float, ...] = (1.0, 2.0, 4.0),
+    ) -> None:
+        self._settings = settings
         self._config = SessionManagerConfig.create(
             api_key=settings.agentduet_api_key.get_secret_value(),
             connector_uuid=settings.agentduet_connector_uuid,
@@ -26,11 +74,17 @@ class TelecomAdapter:
             call_audio=CallAudioConfig(sample_rate=settings.call_audio_sample_rate),
         )
         self._sm: SessionManager | None = None
+        self._turn = turn
+        self._dedup = dedup
+        self._send_retry_delays = send_retry_delays
+        # One lock per conversation: turns of one user stay serial (Forward
+        # 409 while processing), different users run concurrently.
+        self._locks: dict[str, asyncio.Lock] = {}
 
     async def run(self, tg: asyncio.TaskGroup) -> None:
         async with SessionManager(self._config) as sm:
             self._sm = sm
-            self._register_handlers(sm, tg)
+            self.register_handlers(sm, tg)
             await sm.run_forever(install_signal_handlers=False)
 
     async def shutdown(self) -> None:
@@ -38,7 +92,87 @@ class TelecomAdapter:
         if self._sm is not None:
             await self._sm.disconnect()
 
-    def _register_handlers(self, sm: SessionManager, tg: asyncio.TaskGroup) -> None:
-        # M2: @sm.on_incoming_message -> dedup claim -> mapper -> forward -> reply
-        # M4: @sm.on_incoming_call    -> process_call(noti) within 10s -> voice relay
-        logger.warning("telecom handlers not implemented yet (M2/M4); inbound events are ignored")
+    def register_handlers(self, sm: SessionManager, tg: asyncio.TaskGroup) -> None:
+        # M4: @sm.on_incoming_call -> process_call(noti) within 10s -> voice relay
+        if self._turn is None or self._dedup is None:
+            logger.warning("telecom handlers not wired (no TurnService); inbound events ignored")
+            return
+
+        @sm.on_incoming_message
+        async def on_message(msg: IncomingMessage) -> None:
+            # The SDK drains handlers on one FIFO worker: dispatch and return
+            # immediately so a slow turn never blocks other conversations.
+            if msg.network is not Network.WA:
+                logger.info("ignoring non-WA message %s (%s)", msg.id, msg.network)
+                return
+            key = msg.conversation or f"{msg.subscriber_id}:{msg.from_address.value}"
+            lock = self._locks.setdefault(key, asyncio.Lock())
+            tg.create_task(self._handle_wa(sm, msg, key, lock), name=f"wa-{msg.id}")
+
+    async def _handle_wa(
+        self, sm: SessionManager, msg: IncomingMessage, conversation: str, lock: asyncio.Lock
+    ) -> None:
+        assert self._turn is not None and self._dedup is not None
+        async with lock:
+            if not await self._dedup.claim("wa_msg", msg.id):
+                return  # redelivery of a handled (or in-flight) message
+            try:
+                text = _wa_text(msg.payload)
+                if text is None:
+                    logger.info("WA message %s has no text body; skipping", msg.id)
+                else:
+                    session = await sm.open_session(
+                        msg.session_id or new_session_id(),
+                        msg.subscriber_id,
+                        participant=msg.from_address,
+                    )
+                    async with session.keep_alive():
+                        reply = await self._turn.run_turn(
+                            external_id=msg.from_address.value,
+                            conversation=conversation,
+                            text=text,
+                            message_id=msg.id,
+                        )
+                        if reply:
+                            await self._send_reply(session, msg, reply)
+            except Exception:
+                await self._dedup.release("wa_msg", msg.id)
+                raise
+            await self._dedup.mark_done("wa_msg", msg.id)
+
+    async def _send_reply(self, session: Session, msg: IncomingMessage, text: str) -> None:
+        client_msg_id = f"wa-reply-{msg.id}"  # SAME key across re-sends: server dedups
+        outbound = SendWAMessage(
+            api_version=self._settings.wa_api_version,
+            data={
+                "messaging_product": "whatsapp",
+                "type": "text",
+                "to": msg.from_address.value,
+                "text": {"body": text},
+            },
+        )
+        attempt = 0
+        while True:
+            try:
+                result = await session.send_message(
+                    outbound, client_msg_id=client_msg_id, conversation=msg.conversation
+                )
+            except (OutboundOverflowError, RequestTimeoutError) as exc:
+                if attempt >= len(self._send_retry_delays):
+                    raise
+                logger.warning("WA send %s retryable error: %s", msg.id, exc)
+                await asyncio.sleep(self._send_retry_delays[attempt])
+                attempt += 1
+                continue
+            if result.success:
+                return
+            if result.error_code in _RETRYABLE_SEND_CODES and attempt < len(
+                self._send_retry_delays
+            ):
+                logger.warning("WA send %s back-pressure: %s", msg.id, result.error_code)
+                await asyncio.sleep(self._send_retry_delays[attempt])
+                attempt += 1
+                continue
+            raise RuntimeError(
+                f"WA send failed for {msg.id}: {result.error_code} {result.error_content}"
+            )

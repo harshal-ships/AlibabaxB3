@@ -5,7 +5,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from b3_backend.store.models import Dedup, Identity, SseCursor
+from b3_backend.store.models import Dedup, Identity, Session, SseCursor
 
 
 def _utcnow() -> datetime:
@@ -179,6 +179,63 @@ class MappingRepo:
                     Identity.identity_id != identity_id,
                 )
                 .values(identity_id=identity_id)
+            )
+
+    async def get_active_session(self, conversation: str) -> Session | None:
+        async with self._sessions() as session:
+            row = (
+                await session.execute(
+                    select(Session).where(
+                        Session.conversation == conversation, Session.archived.is_(False)
+                    )
+                )
+            ).scalar_one_or_none()
+            if row is not None:
+                row.last_turn_at = _as_utc(row.last_turn_at)
+            return row
+
+    async def save_session(
+        self, session_id: str, identity_id: str, conversation: str
+    ) -> None:
+        now = _utcnow()
+        async with self._sessions() as session, session.begin():
+            session.add(
+                Session(
+                    session_id=session_id,
+                    identity_id=identity_id,
+                    conversation=conversation,
+                    last_turn_at=now,
+                    created_at=now,
+                )
+            )
+
+    async def touch_session(self, session_id: str) -> None:
+        async with self._sessions() as session, session.begin():
+            await session.execute(
+                update(Session)
+                .where(Session.session_id == session_id)
+                .values(last_turn_at=_utcnow())
+            )
+
+    async def rollover_session(
+        self, old_session_id: str, new_session_id: str, identity_id: str, conversation: str
+    ) -> None:
+        """Archive old + insert new in ONE txn (partial unique index holds)."""
+        now = _utcnow()
+        async with self._sessions() as session, session.begin():
+            await session.execute(
+                update(Session)
+                .where(Session.session_id == old_session_id)
+                .values(archived=True)
+            )
+            session.add(
+                Session(
+                    session_id=new_session_id,
+                    identity_id=identity_id,
+                    conversation=conversation,
+                    last_turn_at=now,
+                    created_at=now,
+                )
             )
 
 

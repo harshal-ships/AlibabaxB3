@@ -1,13 +1,9 @@
 """requires_action resolution: always_ask confirmations (M1), custom tools (M3).
 
-Verified (§07): session.status_idle with stop_reason.type=requires_action lists
-the pending tool-call events in stop_reason.event_ids. A tool with the
+Verified (§07 + official Qoder API reference, events table): a tool with the
 always_ask policy pauses before execution; the decision is submitted as a
-user.tool_confirmation event (allow or deny).
-
-ASSUMPTION (contract lane must confirm): the confirmation payload uses
-{"tool_use_id": <pending event id>, "decision": "allow"|"deny"}, mirroring
-user.custom_tool_result's custom_tool_use_id convention.
+user.tool_confirmation event with {"tool_use_id": <pending event id>,
+"result": "allow"|"deny"} and an optional "deny_message".
 """
 
 import logging
@@ -53,12 +49,14 @@ class RequiresActionHandler:
         *,
         decider: Decider | None = None,
         custom_executor: CustomExecutor | None = None,
+        deny_message: str | None = None,
     ) -> None:
         self._client = client
         self._identity_id = identity_id
         self._session_id = session_id
         self._decider = decider if decider is not None else _deny_all
         self._custom_executor = custom_executor
+        self._deny_message = deny_message
         self._tool_events: dict[str, Event] = {}
 
     async def __call__(self, event: Event) -> None:
@@ -79,10 +77,16 @@ class RequiresActionHandler:
                     logger.warning("custom tool %s pending but no executor wired (M3)", event_id)
                 continue
             allowed = await self._decider(tool_event)
+            payload: dict[str, str] = {
+                "tool_use_id": event_id,
+                "result": "allow" if allowed else "deny",
+            }
+            if not allowed and self._deny_message is not None:
+                payload["deny_message"] = self._deny_message
             await self._client.submit_event(
                 self._identity_id,
                 self._session_id,
                 USER_TOOL_CONFIRMATION,
-                {"tool_use_id": event_id, "decision": "allow" if allowed else "deny"},
+                payload,
                 idempotency_key=f"confirm-{event_id}",
             )

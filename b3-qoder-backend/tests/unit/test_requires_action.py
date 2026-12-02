@@ -45,7 +45,7 @@ async def test_always_ask_allow_sends_confirmation():
         assert body["events"][0] == {
             "type": "user.tool_confirmation",
             "tool_use_id": "evt_t",
-            "decision": "allow",
+            "result": "allow",
         }
         assert request.headers["idempotency-key"] == "confirm-evt_t"
 
@@ -59,7 +59,9 @@ async def test_no_decider_denies_by_default():
         route = respx.post(EVENTS_URL).mock(
             return_value=httpx.Response(200, json={"data": []})
         )
-        handler = RequiresActionHandler(_client(http), "idn_1", "s1")
+        handler = RequiresActionHandler(
+            _client(http), "idn_1", "s1", deny_message="Not permitted for this user."
+        )
         await handler(_event("evt_t", "agent.mcp_tool_use", name="refund"))
         await handler(
             _event(
@@ -69,7 +71,8 @@ async def test_no_decider_denies_by_default():
             )
         )
         body = json.loads(route.calls[0].request.content)
-        assert body["events"][0]["decision"] == "deny"
+        assert body["events"][0]["result"] == "deny"
+        assert body["events"][0]["deny_message"] == "Not permitted for this user."
 
 
 async def test_end_turn_idle_does_not_confirm():
