@@ -26,6 +26,7 @@ def settings() -> Settings:
         agentduet_api_key="test-api-key",
         agentduet_connector_uuid="00000000-0000-0000-0000-000000000000",
         qoder_sa_key="test-sa-key",
+        qoder_pat=None,  # never inherit a shell-exported QODER_PAT
         admin_api_token="test-admin-token-0123456789",
         database_url="sqlite+aiosqlite://",
     )

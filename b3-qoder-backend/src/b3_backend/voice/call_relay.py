@@ -26,7 +26,7 @@ from uuid import uuid4
 
 import structlog
 from agentduet import BufferFullError, Call, CallClosedError
-from websockets.exceptions import ConnectionClosed
+from websockets.exceptions import ConnectionClosed, InvalidStatus
 
 from b3_backend.admin.client import AdminClient
 from b3_backend.config import Settings
@@ -116,9 +116,13 @@ class VoiceCallService:
                     ) as conn:
                         await conn.wait_ready()
                         await self._relay(call, conn, stop)
-                except (ConnectionClosed, OSError, RealtimeError) as exc:
+                except (ConnectionClosed, OSError, RealtimeError, InvalidStatus) as exc:
                     if stop.is_set():
                         break
+                    if isinstance(exc, InvalidStatus) and exc.response.status_code == 401:
+                        # Expired/revoked SAT during rollover: drop the cached
+                        # token so the next conversation mints a fresh one.
+                        self._forward.refresh_auth(identity_id)
                     logger.warning(
                         "realtime link for call %s dropped (%s); new conversation", call.id, exc
                     )

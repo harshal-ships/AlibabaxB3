@@ -6,8 +6,11 @@ Verified contracts (architecture guide §06/§07/§12):
   (the first id is used as Last-Event-ID).
 - GET /sessions/{id}/events/stream with Last-Event-ID; event_deltas[]=agent.message
   subscribes to reply text deltas.
-- GET /sessions/{id}/events is the gap-fill history endpoint.
-- Retries: 429/5xx with 1->2->4s backoff, max 3, SAME Idempotency-Key.
+- GET /sessions/{id}/events is the gap-fill history endpoint (cursor pages:
+  limit<=100, after_id=last_id while has_more; official list-events docs).
+- Retries: 429/5xx AND httpx.TransportError with 1->2->4s backoff, max 3,
+  SAME Idempotency-Key.
+- Request bodies are capped at 4 MB (§05); larger content goes via /files.
 - 401: invalidate the Identity SAT, re-fetch, retry ONCE (same key).
 - 409 while processing: SessionBusyError -> caller keeps 1 serial queue per
   session and sends after session.status_idle.
@@ -15,6 +18,7 @@ Verified contracts (architecture guide §06/§07/§12):
 """
 
 import asyncio
+import json
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
@@ -28,6 +32,7 @@ from b3_backend.forward.events import Event
 logger = logging.getLogger(__name__)
 
 MAX_UPLOAD_BYTES = 500 * 1024 * 1024  # §10 hard upload limit (500 MiB)
+MAX_REQUEST_BYTES = 4 * 1024 * 1024  # §05 request body cap (4 MB)
 
 
 class ForwardError(RuntimeError):
@@ -113,9 +118,18 @@ class ForwardClient:
         refreshed = False
         attempt = 0
         while True:
-            resp = await self._http.request(
-                method, url, headers=headers, json=json, params=params, files=files, data=form
-            )
+            try:
+                resp = await self._http.request(
+                    method, url, headers=headers, json=json, params=params, files=files, data=form
+                )
+            except httpx.TransportError as exc:
+                # Connect/reset/timeout blips are transient: same backoff budget
+                # and SAME Idempotency-Key, so a replayed POST stays deduped.
+                if attempt >= len(self._retry_delays):
+                    raise ForwardError(f"{method} {path} transport failure: {exc}") from exc
+                await asyncio.sleep(self._retry_delays[attempt])
+                attempt += 1
+                continue
             if resp.status_code == 401 and not refreshed:
                 refreshed = True
                 self.refresh_auth(identity_id)
@@ -227,12 +241,18 @@ class ForwardClient:
         *,
         idempotency_key: str,
     ) -> list[str]:
-        """POST /sessions/{id}/events; returns the created event ids (data[].id)."""
+        """POST /sessions/{id}/events; returns the created event ids (data[].id).
+
+        The first id seeds Last-Event-ID for the turn's stream (§05 step 6).
+        """
+        body = {"events": [{"type": event_type, **payload}]}
+        if len(json.dumps(body).encode("utf-8")) > MAX_REQUEST_BYTES:
+            raise ForwardError("event body exceeds the 4 MB request cap; upload via /files")
         resp = await self._request(
             "POST",
             f"/sessions/{session_id}/events",
             identity_id,
-            json={"events": [{"type": event_type, **payload}]},
+            json=body,
             idempotency_key=idempotency_key,
         )
         if resp.status_code == 200:
@@ -243,16 +263,29 @@ class ForwardClient:
     async def list_events(
         self, identity_id: str, session_id: str, *, after_id: str | None = None
     ) -> list[Event]:
-        """Event history for SSE gap recovery (single page per call)."""
-        params = {"after_id": after_id} if after_id is not None else None
-        resp = await self._request(
-            "GET", f"/sessions/{session_id}/events", identity_id, params=params
-        )
-        if resp.status_code != 200:
-            raise self._error(resp, "list_events")
-        body = resp.json()
-        items = body.get("data", []) if isinstance(body, dict) else body
-        return [_parse_event(item, session_id) for item in items if isinstance(item, dict)]
+        """Event history for SSE gap recovery: ALL pages after the cursor.
+
+        Verified (official list-events docs): limit<=100 (default 20),
+        after_id cursor, has_more + last_id drive pagination.
+        """
+        params: dict[str, Any] = {"limit": 100}
+        if after_id is not None:
+            params["after_id"] = after_id
+        events: list[Event] = []
+        while True:
+            resp = await self._request(
+                "GET", f"/sessions/{session_id}/events", identity_id, params=params
+            )
+            if resp.status_code != 200:
+                raise self._error(resp, "list_events")
+            body = resp.json()
+            items = body.get("data", []) if isinstance(body, dict) else body
+            events.extend(
+                _parse_event(item, session_id) for item in items if isinstance(item, dict)
+            )
+            if not isinstance(body, dict) or not body.get("has_more") or not body.get("last_id"):
+                return events
+            params["after_id"] = body["last_id"]
 
     @asynccontextmanager
     async def stream(

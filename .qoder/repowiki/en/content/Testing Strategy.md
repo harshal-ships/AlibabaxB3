@@ -4,6 +4,8 @@
 **Referenced Files in This Document**
 - [pyproject.toml](file://b3-qoder-backend/pyproject.toml)
 - [conftest.py](file://b3-qoder-backend/tests/conftest.py)
+- [test_config.py](file://b3-qoder-backend/tests/unit/test_config.py)
+- [config.py](file://b3-qoder-backend/src/b3_backend/config.py)
 - [test_token_manager.py](file://b3-qoder-backend/tests/unit/test_token_manager.py)
 - [test_forward_client.py](file://b3-qoder-backend/tests/unit/test_forward_client.py)
 - [test_sse_consumer.py](file://b3-qoder-backend/tests/unit/test_sse_consumer.py)
@@ -16,16 +18,24 @@
 - [db.py](file://b3-qoder-backend/src/b3_backend/store/db.py)
 </cite>
 
+## Update Summary
+**Changes Made**
+- Added comprehensive Configuration Validation Testing section documenting test_config.py coverage
+- Updated Core Components section to include configuration validation testing patterns
+- Enhanced Test Organization section with configuration-specific testing strategies
+- Added new diagram illustrating configuration validation flow
+
 ## Table of Contents
 1. [Introduction](#introduction)
 2. [Project Structure](#project-structure)
 3. [Core Components](#core-components)
 4. [Architecture Overview](#architecture-overview)
 5. [Detailed Component Analysis](#detailed-component-analysis)
-6. [Dependency Analysis](#dependency-analysis)
-7. [Performance Considerations](#performance-considerations)
-8. [Troubleshooting Guide](#troubleshooting-guide)
-9. [Conclusion](#conclusion)
+6. [Configuration Validation Testing](#configuration-validation-testing)
+7. [Dependency Analysis](#dependency-analysis)
+8. [Performance Considerations](#performance-considerations)
+9. [Troubleshooting Guide](#troubleshooting-guide)
+10. [Conclusion](#conclusion)
 
 ## Introduction
 This document describes the testing strategy for the B3 Networks Qoder Integration Backend. It covers the pytest and asyncio setup, test organization across unit and contract lanes, fixture management for configuration and database access, mocking strategies for external services (Qoder API and WhatsApp), data management patterns, async operation testing, error handling scenarios, performance considerations, continuous integration guidance, coverage expectations, quality gates, and best practices for reliability in distributed systems.
@@ -49,6 +59,7 @@ A3["b3_backend/forward/sse.py"]
 A4["b3_backend/forward/turn.py"]
 A5["b3_backend/telecom/adapter.py"]
 A6["b3_backend/store/db.py"]
+A7["b3_backend/config.py"]
 end
 U --> A1
 U --> A2
@@ -56,6 +67,7 @@ U --> A3
 U --> A4
 U --> A5
 U --> A6
+U --> A7
 C --> A1
 ```
 
@@ -67,6 +79,7 @@ C --> A1
 - [test_turn_service.py:1-335](file://b3-qoder-backend/tests/unit/test_turn_service.py#L1-L335)
 - [test_whatsapp_adapter.py:1-286](file://b3-qoder-backend/tests/unit/test_whatsapp_adapter.py#L1-L286)
 - [db.py:9-26](file://b3-qoder-backend/src/b3_backend/store/db.py#L9-L26)
+- [config.py:8-123](file://b3-qoder-backend/src/b3_backend/config.py#L8-L123)
 
 **Section sources**
 - [pyproject.toml:43-50](file://b3-qoder-backend/pyproject.toml#L43-L50)
@@ -77,10 +90,12 @@ C --> A1
 - External HTTP mocking: respx used extensively to intercept httpx calls to Qoder APIs and internal services.
 - Database fixtures: an in-memory SQLite engine with StaticPool, session maker, and a reusable db_session fixture.
 - Settings fixture: provides a minimal Settings instance with test values and an in-memory database URL.
+- Configuration validation: comprehensive pydantic-based settings validation with field validators and model validators.
 - Opt-in lanes: contract and chaos markers are skipped by default; they require explicit environment flags.
 
 Key responsibilities:
 - Unit tests validate component behavior, error mapping, retry logic, idempotency, and state transitions.
+- Configuration tests ensure environment variable conversion, validation rules, and security constraints.
 - Contract tests validate request/response shapes against live Qoder endpoints.
 - DB-related tests verify engine pragmas and repository semantics like deduplication and lease recovery.
 
@@ -88,11 +103,12 @@ Key responsibilities:
 - [pyproject.toml:27-50](file://b3-qoder-backend/pyproject.toml#L27-L50)
 - [conftest.py:22-52](file://b3-qoder-backend/tests/conftest.py#L22-L52)
 - [test_db_pragmas.py:1-18](file://b3-qoder-backend/tests/unit/test_db_pragmas.py#L1-L18)
+- [test_config.py:1-84](file://b3-qoder-backend/tests/unit/test_config.py#L1-L84)
 
 ## Architecture Overview
 The backend integrates several components that are exercised by tests:
 - TokenManager manages short-lived tokens for admin and identity scopes, caching and refreshing as needed.
-- ForwardClient implements REST interactions with Qoder’s forward API, including retries, idempotency keys, and error mapping.
+- ForwardClient implements REST interactions with Qoder's forward API, including retries, idempotency keys, and error mapping.
 - SseConsumer streams events from Qoder, persists cursor state, deduplicates events, and handles reconnection and auth refresh.
 - TurnService orchestrates identity/session mapping, silence windows, custom tool execution, and outbox publishing.
 - TelecomAdapter coordinates per-conversation concurrency, session reuse, keep-alive, retries, and outreach callbacks.
@@ -275,7 +291,7 @@ Focus areas:
 - Session reuse, participant echo, and conversation echoing.
 - Anonymous participants receiving fresh session IDs.
 - Keep-alive context around turn execution.
-- Outreach callback sending messages back to caller’s conversation with tool key.
+- Outreach callback sending messages back to caller's conversation with tool key.
 - Retryable send failures resend with same client_msg_id; terminal failures release lease for redelivery.
 - Redelivery idempotency ensures single processing.
 - Ignoring non-text payloads and non-WA networks.
@@ -355,12 +371,58 @@ Usage pattern:
 **Section sources**
 - [test_qoder_tokens.py:1-46](file://b3-qoder-backend/tests/contract/test_qoder_tokens.py#L1-L46)
 
+## Configuration Validation Testing
+
+### Overview
+Configuration validation testing ensures that the application's Settings class properly validates environment variables, converts types correctly, and enforces security constraints. The test suite comprehensively covers string-to-int conversion, sample rate validation, token length requirements, and environment-specific restrictions.
+
+### Key Testing Patterns
+
+#### String Environment Variable Conversion
+Environment variables arrive as strings but need to be converted to appropriate types. The test suite verifies that integer fields like `call_audio_sample_rate` properly convert string values from `.env` files.
+
+```mermaid
+flowchart TD
+EnvVar["String env value<br/>'8000'"] --> Validator["_sample_rate_int()"]
+Validator --> Convert["int(v) if isinstance(v, str)"]
+Convert --> Literal["Literal[8000, 16000, 24000]"]
+Literal --> Valid["✓ Valid sample rate"]
+```
+
+**Diagram sources**
+- [config.py:61-65](file://b3-qoder-backend/src/b3_backend/config.py#L61-L65)
+- [test_config.py:16-21](file://b3-qoder-backend/tests/unit/test_config.py#L16-L21)
+
+#### Sample Rate Validation
+The system accepts only specific audio sample rates (8000, 16000, 24000 Hz) and rejects invalid values like 44100 Hz.
+
+#### ADMIN_API_TOKEN Security Validation
+Minimum length enforcement ensures tokens meet security requirements (≥16 characters).
+
+#### Environment-Specific Restrictions
+Personal Access Tokens (PAT) are restricted to local development environments only, preventing accidental deployment to staging/prod.
+
+### Test Coverage Areas
+
+**Updated** Added comprehensive configuration validation testing covering:
+
+- **String to Integer Conversion**: Validates that environment variables arriving as strings are properly converted to integers for numeric fields like `call_audio_sample_rate`.
+- **Invalid Value Rejection**: Ensures that invalid sample rates (e.g., 44100 Hz) are rejected during configuration validation.
+- **Security Constraints**: Enforces minimum length requirements for sensitive tokens like `ADMIN_API_TOKEN`.
+- **Environment Scoping**: Validates that certain configuration options (like PAT) are restricted to specific environments.
+- **Parameterized Testing**: Uses pytest parameterization to test multiple valid values efficiently.
+
+**Section sources**
+- [test_config.py:1-84](file://b3-qoder-backend/tests/unit/test_config.py#L1-L84)
+- [config.py:61-117](file://b3-qoder-backend/src/b3_backend/config.py#L61-L117)
+
 ## Dependency Analysis
 External dependencies and their roles in tests:
 - pytest and pytest-asyncio: test framework and async support.
 - respx: HTTP mocking layer over httpx.
 - SQLAlchemy async engine/sessionmaker: in-memory SQLite for deterministic DB tests.
 - FastAPI/Uvicorn/websockets/httpx-sse: runtime dependencies exercised indirectly by components under test.
+- Pydantic-settings: configuration management with validation and environment variable handling.
 
 ```mermaid
 graph LR
@@ -368,6 +430,7 @@ PyTest["pytest + pytest-asyncio"] --> Tests["Unit & Contract Tests"]
 Respx["respx"] --> Tests
 SQLA["SQLAlchemy Async"] --> Tests
 HTTPX["httpx"] --> Tests
+Pydantic["Pydantic Settings"] --> Tests
 App["Backend Components"] --> Tests
 ```
 
@@ -383,8 +446,7 @@ App["Backend Components"] --> Tests
 - For concurrency tests, use small timeouts and controlled blocking gates to prevent flakiness.
 - Prefer deterministic assertions over timing-sensitive checks; where necessary, assert counts and state rather than exact timestamps.
 - When measuring performance, isolate hot paths (e.g., SSE consumer loop) and avoid unrelated overhead.
-
-[No sources needed since this section provides general guidance]
+- Configuration validation tests should be fast and deterministic, focusing on validation logic rather than I/O operations.
 
 ## Troubleshooting Guide
 Common issues and resolutions:
@@ -393,6 +455,7 @@ Common issues and resolutions:
 - Database lock contention: confirm SQLite WAL and busy_timeout are applied; use tmp_path-based files for isolation.
 - Unexpected retries: verify idempotency keys are stable across retries and that 401 handlers trigger token invalidation before retry.
 - WhatsApp adapter ordering: ensure per-conversation gating prevents head-of-line blocking while serializing within the same conversation.
+- Configuration validation failures: check that environment variables are properly formatted and meet all validation requirements (length, format, allowed values).
 
 **Section sources**
 - [test_qoder_tokens.py:1-46](file://b3-qoder-backend/tests/contract/test_qoder_tokens.py#L1-L46)
@@ -400,8 +463,7 @@ Common issues and resolutions:
 - [test_db_pragmas.py:1-18](file://b3-qoder-backend/tests/unit/test_db_pragmas.py#L1-L18)
 - [test_forward_client.py:65-89](file://b3-qoder-backend/tests/unit/test_forward_client.py#L65-L89)
 - [test_whatsapp_adapter.py:132-164](file://b3-qoder-backend/tests/unit/test_whatsapp_adapter.py#L132-L164)
+- [test_config.py:1-84](file://b3-qoder-backend/tests/unit/test_config.py#L1-L84)
 
 ## Conclusion
-The test suite combines robust unit tests with selective contract tests to cover critical paths: token management, Qoder API interactions, SSE event consumption, turn orchestration, and WhatsApp adapter behavior. The strategy emphasizes deterministic mocks, in-memory databases, and careful async handling to maintain reliability. By following the patterns outlined here—clear lane separation, targeted mocking, and rigorous error-path coverage—the team can sustain high confidence in the system’s correctness and resilience.
-
-[No sources needed since this section summarizes without analyzing specific files]
+The test suite combines robust unit tests with selective contract tests to cover critical paths: token management, Qoder API interactions, SSE event consumption, turn orchestration, WhatsApp adapter behavior, and comprehensive configuration validation. The strategy emphasizes deterministic mocks, in-memory databases, careful async handling, and thorough configuration validation to maintain reliability. By following the patterns outlined here—clear lane separation, targeted mocking, rigorous error-path coverage, and comprehensive configuration testing—the team can sustain high confidence in the system's correctness and resilience.

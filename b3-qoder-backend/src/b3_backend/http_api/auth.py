@@ -1,9 +1,6 @@
 import hmac
 
 from fastapi import Header, HTTPException
-from starlette.datastructures import Headers
-from starlette.responses import PlainTextResponse
-from starlette.types import ASGIApp, Receive, Scope, Send
 
 from b3_backend.config import get_settings
 
@@ -23,20 +20,3 @@ async def require_bearer(authorization: str = Header(default="")) -> None:
     """
     if not _authorized(authorization):
         raise HTTPException(status_code=401, detail="unauthorized")
-
-
-class BearerAuthASGI:
-    """Same guard for mounted sub-apps (e.g. /mcp): Mount bypasses route
-    dependencies, so auth must wrap the ASGI app itself."""
-
-    def __init__(self, app: ASGIApp) -> None:
-        self._app = app
-
-    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] == "http":
-            headers = Headers(scope=scope)
-            if not _authorized(headers.get("authorization", "")):
-                response = PlainTextResponse("unauthorized", status_code=401)
-                await response(scope, receive, send)
-                return
-        await self._app(scope, receive, send)

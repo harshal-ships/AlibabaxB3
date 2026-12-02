@@ -19,6 +19,7 @@ from agentduet import (
     RequestTimeoutError,
     SendMessageResult,
     SendWAMessage,
+    TransportError,
 )
 
 from b3_backend.store.repos import DedupRepo
@@ -51,11 +52,14 @@ def _msg(
 class FakeTurn:
     """Stands in for TurnService; optionally blocks on per-message gates."""
 
-    def __init__(self, reply: str = "Agent reply", *, blocking: bool = False) -> None:
+    def __init__(
+        self, reply: str = "Agent reply", *, blocking: bool = False, fail: bool = False
+    ) -> None:
         self.reply = reply
         self.calls: list[tuple[str, str, str, str]] = []
         self.order: list[str] = []
         self.blocking = blocking
+        self.fail = fail
         self.started: dict[str, asyncio.Event] = {}
         self.gates: dict[str, asyncio.Event] = {}
         self.probe_results: list[bool] = []
@@ -73,6 +77,8 @@ class FakeTurn:
         if self.blocking:
             self.started.setdefault(message_id, asyncio.Event()).set()
             await self.gates.setdefault(message_id, asyncio.Event()).wait()
+        if self.fail:
+            raise RuntimeError("turn blew up (e.g. IdentityDisabledError / BudgetExceededError)")
         return self.reply
 
 
@@ -232,9 +238,19 @@ async def test_outreach_sends_to_callers_conversation_with_tool_key(settings, se
     [
         OutboundOverflowError("[OUTBOUND_MSG_OVERFLOW] outbound queue full"),
         RequestTimeoutError("msg.out timed out"),
+        TransportError("connection dropped mid-send"),
         SendMessageResult(success=False, error_code=MessageErrorCode.OUTBOUND_MSG_OVERFLOW),
+        SendMessageResult(success=False, error_code=MessageErrorCode.SERVER_DRAINING),
+        SendMessageResult(success=False, error_code=MessageErrorCode.REMOTE_ERROR),
     ],
-    ids=["overflow-exception", "timeout-exception", "overflow-result"],
+    ids=[
+        "overflow-exception",
+        "timeout-exception",
+        "transport-exception",
+        "overflow-result",
+        "draining-result",
+        "remote-error-result",
+    ],
 )
 async def test_retryable_send_failures_resend_with_same_client_msg_id(
     settings, session_maker, effect
@@ -248,17 +264,48 @@ async def test_retryable_send_failures_resend_with_same_client_msg_id(
     assert session.sent[0][1] == session.sent[1][1] == "wa-reply-m1"
 
 
-async def test_terminal_send_failure_releases_lease(settings, session_maker):
+async def test_terminal_send_failure_releases_lease_without_crashing_server(
+    settings, session_maker
+):
+    """P0: a failed send must NOT escape into the shared TaskGroup."""
     adapter, sm, session = _adapter(settings, session_maker, FakeTurn())
     session.send_effects = [
         SendMessageResult(success=False, error_code=MessageErrorCode.QUOTA_EXCEEDED)
     ]
-    with pytest.raises(BaseExceptionGroup):
-        async with asyncio.TaskGroup() as tg:
-            adapter.register_handlers(sm, tg)  # pyright: ignore[reportArgumentType]
-            await sm.handler(_msg("m1"))
+    sibling_finished = asyncio.Event()
+
+    async def sibling() -> None:
+        await asyncio.sleep(0.05)  # still running while the WA task fails
+        sibling_finished.set()
+
+    async with asyncio.TaskGroup() as tg:  # must exit WITHOUT ExceptionGroup
+        adapter.register_handlers(sm, tg)  # pyright: ignore[reportArgumentType]
+        tg.create_task(sibling())
+        await sm.handler(_msg("m1"))
+    assert sibling_finished.is_set()  # sibling was not cancelled
     # lease released: redelivery can claim again
     assert await DedupRepo(session_maker).claim("wa_msg", "m1") is True
+
+
+async def test_failed_turn_is_contained_and_lease_released(settings, session_maker):
+    """P0: IdentityDisabledError/BudgetExceededError in a turn kills only that turn."""
+    turn = FakeTurn(fail=True)
+    adapter, sm, session = _adapter(settings, session_maker, turn)
+    async with asyncio.TaskGroup() as tg:  # must exit WITHOUT ExceptionGroup
+        adapter.register_handlers(sm, tg)  # pyright: ignore[reportArgumentType]
+        await sm.handler(_msg("m1"))
+    assert turn.calls  # the turn ran and raised
+    assert session.sent == []  # no reply delivered
+    dedup = DedupRepo(session_maker)
+    assert await dedup.claim("wa_msg", "m1") is True  # lease WAS released
+    await dedup.release("wa_msg", "m1")  # drop the probe lease for redelivery
+    # a redelivery after the failure is processed again (lease was released)
+    turn.fail = False
+    async with asyncio.TaskGroup() as tg2:
+        adapter.register_handlers(sm, tg2)  # pyright: ignore[reportArgumentType]
+        await sm.handler(_msg("m1"))
+    assert len(turn.calls) == 2
+    assert len(session.sent) == 1
 
 
 async def test_redelivered_message_is_processed_once(settings, session_maker):

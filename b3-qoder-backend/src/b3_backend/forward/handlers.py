@@ -34,7 +34,9 @@ async def _deny_all(_event: Event | None) -> bool:
 class RequiresActionHandler:
     """Compose into the SSE handler chain; sees every event of one session.
 
-    - Tracks tool_use events by id.
+    - Tracks tool_use events by id; a pending id missing from memory (SSE
+      reconnect/restart after the tool_use was already acked) is recovered
+      from event history so a custom tool is never silently denied.
     - On idle/requires_action: custom tool events go to the executor (M3);
       built-in/MCP pending confirmations go to the decider. No decider wired
       means deny-by-default (always_ask must never auto-allow).
@@ -70,6 +72,11 @@ class RequiresActionHandler:
             return
         for event_id in stop_reason.get("event_ids", []):
             tool_event = self._tool_events.get(event_id)
+            if tool_event is None:
+                # Crash/reconnect gap: the tool_use event was processed (and
+                # deduped) before this consumer instance existed. Recover it
+                # from history instead of falling through to a deny.
+                tool_event = await self._recover_event(event_id)
             if tool_event is not None and tool_event.type == AGENT_CUSTOM_TOOL_USE:
                 if self._custom_executor is not None:
                     await self._custom_executor(tool_event)
@@ -90,3 +97,17 @@ class RequiresActionHandler:
                 payload,
                 idempotency_key=f"confirm-{event_id}",
             )
+
+    async def _recover_event(self, event_id: str) -> Event | None:
+        """Scan session history (all pages) for a tool_use id missing in memory."""
+        try:
+            history = await self._client.list_events(self._identity_id, self._session_id)
+        except Exception:  # noqa: BLE001 - recovery is best-effort; deny-by-default stands
+            logger.warning("could not recover tool event %s from history", event_id)
+            return None
+        for event in history:
+            if event.type in _TOOL_USE_TYPES:
+                self._tool_events[event.id] = event
+            if event.id == event_id:
+                return event
+        return None

@@ -195,6 +195,30 @@ async def test_template_usage_included_when_configured(settings, session_maker):
         assert route.calls[0].request.url.params["template_ids"] == "tmpl_1"
 
 
+async def test_template_id_resolved_once_across_hours(settings, session_maker):
+    """No hourly POST /templates round-trip: the id is cached after hour one."""
+    mapping = MappingRepo(session_maker)
+    await mapping.save_identity("wa_1", "idn_1")
+    settings = settings.model_copy(
+        update={"qoder_environment_id": "env_1", "qoder_model": "ultimate"}
+    )
+    async with httpx.AsyncClient() as http, respx.mock:
+        _exchange()
+        respx.get(IDENTITY_USAGE_URL).mock(return_value=httpx.Response(200, json={"data": []}))
+        ensure = respx.post(f"{BASE}/templates").mock(
+            return_value=httpx.Response(200, json={"id": "tmpl_1"})
+        )
+        usage = respx.get(TEMPLATE_USAGE_URL).mock(
+            return_value=httpx.Response(200, json={"data": []})
+        )
+        reconciler = _reconciler(http, settings, session_maker)
+        assert await reconciler.reconcile_hour(T0, T1) is not None
+        assert await reconciler.reconcile_hour(T1, T1 + timedelta(hours=1)) is not None
+        assert ensure.call_count == 1  # resolved once, cached for later hours
+        assert usage.call_count == 2
+        assert usage.calls[1].request.url.params["template_ids"] == "tmpl_1"
+
+
 async def test_run_exits_immediately_when_stopped(settings, session_maker):
     async with httpx.AsyncClient() as http, respx.mock:
         reconciler = _reconciler(http, settings, session_maker)

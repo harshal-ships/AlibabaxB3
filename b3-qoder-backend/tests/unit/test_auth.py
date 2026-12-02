@@ -1,12 +1,11 @@
-"""Bearer guard: route dependency and ASGI wrapper for mounted sub-apps."""
+"""Bearer guard: require_bearer route dependency (constant-time compare)."""
 
 import httpx
 import pytest
-from starlette.responses import PlainTextResponse
-from starlette.types import Receive, Scope, Send
+from fastapi import Depends, FastAPI
 
 from b3_backend.config import get_settings
-from b3_backend.http_api.auth import BearerAuthASGI
+from b3_backend.http_api.auth import require_bearer
 
 TOKEN = "test-admin-token-0123456789"
 
@@ -21,32 +20,38 @@ def auth_env(monkeypatch):
     get_settings.cache_clear()
 
 
-async def _ok_app(scope: Scope, receive: Receive, send: Send) -> None:
-    await PlainTextResponse("ok")(scope, receive, send)
+def _app() -> FastAPI:
+    app = FastAPI()
+
+    @app.get("/admin/ping", dependencies=[Depends(require_bearer)])
+    async def ping() -> dict[str, str]:
+        return {"status": "ok"}
+
+    return app
 
 
-async def _get(app, headers: dict[str, str] | None = None) -> httpx.Response:
-    transport = httpx.ASGITransport(app=app)
+async def _get(headers: dict[str, str] | None = None) -> httpx.Response:
+    transport = httpx.ASGITransport(app=_app())
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-        return await client.get("/mcp", headers=headers)
+        return await client.get("/admin/ping", headers=headers)
 
 
 async def test_missing_token_rejected(auth_env):
-    resp = await _get(BearerAuthASGI(_ok_app))
+    resp = await _get()
     assert resp.status_code == 401
 
 
 async def test_wrong_token_rejected(auth_env):
-    resp = await _get(BearerAuthASGI(_ok_app), {"Authorization": "Bearer wrong-token"})
+    resp = await _get({"Authorization": "Bearer wrong-token"})
     assert resp.status_code == 401
 
 
 async def test_wrong_scheme_rejected(auth_env):
-    resp = await _get(BearerAuthASGI(_ok_app), {"Authorization": f"Basic {TOKEN}"})
+    resp = await _get({"Authorization": f"Basic {TOKEN}"})
     assert resp.status_code == 401
 
 
 async def test_valid_token_passes(auth_env):
-    resp = await _get(BearerAuthASGI(_ok_app), {"Authorization": f"Bearer {TOKEN}"})
+    resp = await _get({"Authorization": f"Bearer {TOKEN}"})
     assert resp.status_code == 200
-    assert resp.text == "ok"
+    assert resp.json() == {"status": "ok"}

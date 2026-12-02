@@ -9,6 +9,7 @@ import respx
 from b3_backend.forward.client import (
     BudgetExceededError,
     ForwardClient,
+    ForwardError,
     IdentityDisabledError,
     SessionBusyError,
 )
@@ -158,3 +159,81 @@ async def test_list_events_after_id_and_parse():
         assert [e.id for e in events] == ["evt_2", "evt_3"]
         assert events[0].session_id == "s1"
         assert route.calls[0].request.url.params["after_id"] == "evt_1"
+
+
+async def test_list_events_paginates_until_has_more_is_false():
+    """Busy disconnects can span >100 events: ALL pages must be gap-filled."""
+    tokens = FakeTokens()
+    async with httpx.AsyncClient() as http, respx.mock:
+        route = respx.get(EVENTS_URL).mock(
+            side_effect=[
+                httpx.Response(
+                    200,
+                    json={
+                        "data": [{"id": "evt_2", "type": "agent.message"}],
+                        "has_more": True,
+                        "last_id": "evt_2",
+                    },
+                ),
+                httpx.Response(
+                    200,
+                    json={
+                        "data": [{"id": "evt_3", "type": "session.status_idle"}],
+                        "has_more": False,
+                    },
+                ),
+            ]
+        )
+        client = _client(http, tokens)
+        events = await client.list_events("idn_1", "s1", after_id="evt_1")
+        assert [e.id for e in events] == ["evt_2", "evt_3"]
+        assert route.call_count == 2
+        assert route.calls[0].request.url.params["limit"] == "100"
+        assert route.calls[1].request.url.params["after_id"] == "evt_2"
+
+
+async def test_transport_error_retries_with_same_idempotency_key():
+    tokens = FakeTokens()
+    async with httpx.AsyncClient() as http, respx.mock:
+        route = respx.post(SESSIONS_URL).mock(
+            side_effect=[
+                httpx.ConnectError("connection reset"),
+                httpx.Response(200, json={"id": "sess_1"}),
+            ]
+        )
+        client = _client(http, tokens)
+        await client.create_session("idn_1", "tmpl_1", idempotency_key="k1")
+        assert route.call_count == 2
+        keys = {call.request.headers["idempotency-key"] for call in route.calls}
+        assert keys == {"k1"}
+
+
+async def test_transport_error_budget_exhausted_raises_forward_error():
+    tokens = FakeTokens()
+    async with httpx.AsyncClient() as http, respx.mock:
+        route = respx.post(SESSIONS_URL).mock(
+            side_effect=httpx.ConnectError("network down")
+        )
+        client = _client(http, tokens)
+        with pytest.raises(ForwardError, match="transport failure"):
+            await client.create_session("idn_1", "tmpl_1", idempotency_key="k1")
+        assert route.call_count == 4  # initial + 3 retries, then give up
+
+
+async def test_submit_event_rejects_body_over_4mb_cap():
+    """§05: request bodies are capped at 4 MB; larger content goes via /files."""
+    tokens = FakeTokens()
+    async with httpx.AsyncClient() as http, respx.mock:
+        route = respx.post(EVENTS_URL).mock(
+            return_value=httpx.Response(200, json={"data": []})
+        )
+        client = _client(http, tokens)
+        with pytest.raises(ForwardError, match="4 MB"):
+            await client.submit_event(
+                "idn_1",
+                "s1",
+                "user.message",
+                {"content": [{"type": "text", "text": "x" * (4 * 1024 * 1024)}]},
+                idempotency_key="msg-big",
+            )
+        assert route.call_count == 0  # rejected before any network call

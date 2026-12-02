@@ -1,15 +1,16 @@
 """Records §08 usage events into the local ledger (M5).
 
-Verified accounting rules (§08 Usage Reconciliation):
+Verified accounting rules (§08 Usage Reconciliation + official events table):
 - span.model_request_end carries an INCREMENT in model_usage.credits; it is
   summed after deduplication by event ID (usage_ledger PK).
-- session.usage is a CUMULATIVE snapshot (usage.total_credits, alongside
-  model_credits / sandbox_runtime_credits); the latest value is used.
+- session.usage is a CUMULATIVE snapshot: total_credits (alongside
+  model_credits / sandbox_runtime_credits) are TOP-LEVEL payload fields per
+  the official list-events reference; the latest value is used.
 
-ASSUMPTION (contract lane must confirm): the payload nests the numbers under
-"model_usage" / "usage" keys exactly as §08 names them. Sub-cent increments
-are rounded half-up to the ledger's 2-decimal column; reconciliation allows
-a 1-cent tolerance per Identity for that rounding plus the server floor.
+ASSUMPTION (contract lane must confirm): the inner "credits" key of
+model_usage. Sub-cent increments are rounded half-up to the ledger's
+2-decimal column; reconciliation allows a 1-cent tolerance per Identity for
+that rounding plus the server floor.
 """
 
 from datetime import UTC, datetime
@@ -52,7 +53,11 @@ class UsageRecorder:
                     _timestamp(event.processed_at),
                 )
         elif event.type == SESSION_USAGE:
-            total = _credits((event.data.get("usage") or {}).get("total_credits"))
+            # Official events table: total_credits is a top-level payload
+            # field; tolerate the nested §08 shape as a fallback.
+            total = _credits(event.data.get("total_credits"))
+            if total is None:
+                total = _credits((event.data.get("usage") or {}).get("total_credits"))
             if total is not None:
                 await self._ledger.snapshot_session(
                     event.session_id, total, _timestamp(event.processed_at)

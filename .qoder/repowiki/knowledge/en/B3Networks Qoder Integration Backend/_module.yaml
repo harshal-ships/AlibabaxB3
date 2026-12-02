@@ -1,6 +1,6 @@
 schema_version: 1
 module_path: ""
-title: B3Networks Qoder Backend — AgentDuet-to-Qoder Bridge
+title: B3Networks Qoder Integration Backend
 scope: []
 source_files: []
 depends_on: []

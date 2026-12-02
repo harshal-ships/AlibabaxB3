@@ -9,7 +9,6 @@ import asyncio
 from contextlib import asynccontextmanager
 from typing import Any
 
-import pytest
 from agentduet import Address, IncomingCallNotification, Network
 
 from b3_backend.store.repos import DedupRepo
@@ -146,12 +145,12 @@ async def test_anonymous_call_gets_fresh_session_id(settings, session_maker):
 
 
 async def test_relay_failure_releases_lease_for_redelivery(settings, session_maker):
+    """P0: a failed call is contained; nothing escapes into the shared TaskGroup."""
     voice = FakeVoice(error=RuntimeError("relay exploded"))
     adapter, sm, _ = _adapter(settings, session_maker, voice)
-    with pytest.raises(BaseExceptionGroup):
-        async with asyncio.TaskGroup() as tg:
-            adapter.register_handlers(sm, tg)  # pyright: ignore[reportArgumentType]
-            await sm.handler(_noti("c1"))
+    async with asyncio.TaskGroup() as tg:  # must exit WITHOUT ExceptionGroup
+        adapter.register_handlers(sm, tg)  # pyright: ignore[reportArgumentType]
+        await sm.handler(_noti("c1"))
     assert await DedupRepo(session_maker).claim("telco_call", "c1") is True
 
 

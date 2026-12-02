@@ -55,6 +55,38 @@ async def test_session_usage_snapshot_latest_wins(session_maker):
     assert await ledger.session_totals_by_identity() == {"idn_1": Decimal("4.50")}
 
 
+async def test_session_usage_top_level_total_credits_preferred(session_maker):
+    """Official events table: total_credits is a TOP-LEVEL payload field."""
+    ledger = LedgerRepo(session_maker)
+    mapping = MappingRepo(session_maker)
+    await mapping.save_identity("wa_1", "idn_1")
+    await mapping.save_session("sess_1", "idn_1", "conv_1")
+    recorder = UsageRecorder(ledger)
+    await recorder.observe(
+        Event(
+            id="evt_top",
+            type="session.usage",
+            session_id="sess_1",
+            processed_at=T0.isoformat(),
+            data={"total_credits": 2.75, "model_credits": 2.5, "sandbox_runtime_credits": 0.25},
+        ),
+        "idn_1",
+    )
+    assert await ledger.session_totals_by_identity() == {"idn_1": Decimal("2.75")}
+    # top-level wins over the nested §08 fallback shape when both are present
+    await recorder.observe(
+        Event(
+            id="evt_both",
+            type="session.usage",
+            session_id="sess_1",
+            processed_at=(T0 + timedelta(minutes=1)).isoformat(),
+            data={"total_credits": 3.0, "usage": {"total_credits": 9.99}},
+        ),
+        "idn_1",
+    )
+    assert await ledger.session_totals_by_identity() == {"idn_1": Decimal("3.00")}
+
+
 async def test_malformed_or_unrelated_events_are_ignored(session_maker):
     ledger = LedgerRepo(session_maker)
     recorder = UsageRecorder(ledger)

@@ -1,8 +1,9 @@
 """Forward admin client: template + identity bootstrap (Administrator SAT).
 
-Verified: POST /templates (200, name unique -> 409), POST /identities
-(201, duplicate external_id -> 409), retry 429/5xx 1->2->4s x3 with the SAME
-Idempotency-Key, 401 -> invalidate admin SAT -> retry once.
+Verified: POST /templates (200/201, name unique -> 409), POST /identities
+(200/201, duplicate external_id -> 409), retry 429/5xx/TransportError
+1->2->4s x3 with the SAME Idempotency-Key, 401 -> invalidate admin SAT ->
+retry once.
 
 ASSUMPTION (not in verified docs, contract lane must confirm): 409 resolution
 uses GET /templates and GET /identities?external_id=... list lookups.
@@ -63,7 +64,17 @@ class AdminClient:
         refreshed = False
         attempt = 0
         while True:
-            resp = await self._http.request(method, url, headers=headers, json=json, params=params)
+            try:
+                resp = await self._http.request(
+                    method, url, headers=headers, json=json, params=params
+                )
+            except httpx.TransportError as exc:
+                # Transient connect/reset/timeout: same backoff + same key.
+                if attempt >= len(self._retry_delays):
+                    raise AdminError(f"{method} {path} transport failure: {exc}") from exc
+                await asyncio.sleep(self._retry_delays[attempt])
+                attempt += 1
+                continue
             if resp.status_code == 401 and not refreshed:
                 refreshed = True
                 self._tokens.invalidate()
@@ -87,7 +98,7 @@ class AdminClient:
             json={"name": name, "model": model, "environment_id": environment_id, **extra},
             idempotency_key=f"tmpl-{name}",
         )
-        if resp.status_code == 200:
+        if resp.status_code in (200, 201):
             return resp.json()["id"]
         if resp.status_code == 409:
             listing = await self._request("GET", "/templates")
@@ -116,7 +127,7 @@ class AdminClient:
         resp = await self._request(
             "POST", "/identities", json=body, idempotency_key=f"idn-{external_id}"
         )
-        if resp.status_code == 201:
+        if resp.status_code in (200, 201):
             identity_id = resp.json()["id"]
         elif resp.status_code == 409:
             identity_id = await self._find_identity_by_external_id(external_id)

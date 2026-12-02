@@ -1,5 +1,6 @@
 """TurnService: identity/session mapping, silence-window rollover, turn E2E."""
 
+import asyncio
 import json
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -402,3 +403,93 @@ async def test_timeout_counted_as_timeout_outcome(settings, session_maker):
                 external_id="628120000111", conversation="conv_1", text="Hi", message_id="m8"
             )
     assert REGISTRY.get_sample_value("b3_turns_total", {"outcome": "timeout"}) == before + 1
+
+
+async def test_submitted_event_id_seeds_cursor_and_last_event_id(settings, session_maker):
+    """§05 step 6: data[0].id from submit seeds Last-Event-ID for the turn."""
+    async with httpx.AsyncClient() as http, respx.mock:
+        respx.post(f"{BASE}/identities").mock(
+            return_value=httpx.Response(201, json={"id": "idn_1"})
+        )
+        respx.post(f"{BASE}/templates").mock(
+            return_value=httpx.Response(200, json={"id": "tmpl_1"})
+        )
+        respx.post(f"{BASE}/sessions").mock(
+            return_value=httpx.Response(201, json={"id": "sess_1"})
+        )
+        submit = respx.post(f"{BASE}/sessions/sess_1/events").mock(
+            return_value=httpx.Response(200, json={"data": [{"id": "evt_u"}]})
+        )
+        history = respx.get(f"{BASE}/sessions/sess_1/events").mock(
+            return_value=httpx.Response(200, json={"data": []})
+        )
+        stream = respx.get(f"{BASE}/sessions/sess_1/events/stream").mock(
+            return_value=_sse_response(
+                _agent_message("evt_a", "Hello!"), _end_turn("evt_i")
+            )
+        )
+        service, _ = _service(http, settings, session_maker)
+        reply = await service.run_turn(
+            external_id="628120000111", conversation="conv_1", text="Hi", message_id="m9"
+        )
+
+    assert reply == "Hello!"
+    assert submit.call_count == 1
+    # gap-fill + stream both start AFTER our own user.message (evt_u),
+    # never replaying it back into the turn
+    assert history.calls[0].request.url.params["after_id"] == "evt_u"
+    assert stream.calls[0].request.headers["last-event-id"] == "evt_u"
+    # the durable cursor advanced monotonically to the terminal event
+    assert await CursorRepo(session_maker).get("sess_1") == "evt_i"
+
+
+class _OpenEndedStream(httpx.AsyncByteStream):
+    """Live SSE connection: frames arrive, then the socket stays open (no EOF)."""
+
+    def __init__(self, body: bytes) -> None:
+        self._body = body
+
+    async def __aiter__(self):
+        yield self._body
+        await asyncio.Event().wait()  # never completes, like a real stream
+
+
+async def test_end_turn_stops_consumer_promptly_on_open_stream(settings, session_maker):
+    """P0: no 5-second stall waiting for a frame that will never come.
+
+    consumer.stop() fires INSIDE the handler on end_turn, so the turn unwinds
+    right after the cursor advance instead of blocking on the open socket.
+    """
+    mapping = MappingRepo(session_maker)
+    await mapping.save_identity("628120000111", "idn_1")
+    await mapping.save_session("sess_1", "idn_1", "conv_1")
+    events = [_agent_message("evt_a", "Done"), _end_turn("evt_i")]
+    body = "".join(f"id: {e['id']}\ndata: {json.dumps(e)}\n\n" for e in events).encode()
+    async with httpx.AsyncClient() as http, respx.mock:
+        respx.post(f"{BASE}/sessions/sess_1/events").mock(
+            return_value=httpx.Response(200, json={"data": [{"id": "evt_u"}]})
+        )
+        respx.get(f"{BASE}/sessions/sess_1/events").mock(
+            return_value=httpx.Response(200, json={"data": []})
+        )
+        respx.get(f"{BASE}/sessions/sess_1/events/stream").mock(
+            return_value=httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                stream=_OpenEndedStream(body),
+            )
+        )
+        service, _ = _service(http, settings, session_maker)
+        # without the in-handler stop this takes the full 5s force-cancel wait
+        reply = await asyncio.wait_for(
+            service.run_turn(
+                external_id="628120000111",
+                conversation="conv_1",
+                text="Hi",
+                message_id="m10",
+            ),
+            timeout=2,
+        )
+
+    assert reply == "Done"
+    assert await CursorRepo(session_maker).get("sess_1") == "evt_i"

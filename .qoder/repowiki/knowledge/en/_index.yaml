@@ -3,11 +3,11 @@ schema_version: 1
 locale: en-US
 branch: main
 nodes_managed: true
-exported_at: "2026-12-02T09:24:33Z"
+exported_at: "2026-12-02T10:26:32Z"
 modules:
     "":
-        dir_name: B3Networks Qoder Backend — AgentDuet-to-Qoder Bridge
-        title: B3Networks Qoder Backend — AgentDuet-to-Qoder Bridge
+        dir_name: B3Networks Qoder Integration Backend
+        title: B3Networks Qoder Integration Backend
         scope: []
         source_files: []
         children:
@@ -15,8 +15,8 @@ modules:
         depends_on: []
         related_to: []
     383f80e1-f4ab-4e08-92ba-7e6b0889a511:
-        dir_name: B3Networks Qoder Backend — AgentDuet-to-Qoder Bridge
-        title: B3Networks Qoder Backend — AgentDuet-to-Qoder Bridge
+        dir_name: B3Networks Qoder Integration Backend
+        title: B3Networks Qoder Integration Backend
         scope:
             - b3-qoder-backend/
             - .gitignore
@@ -32,8 +32,8 @@ modules:
         depends_on: []
         related_to: []
     383f80e1-f4ab-4e08-92ba-7e6b0889a511/5afa5c7f-d366-4883-986d-88a1391cc98f:
-        dir_name: Qoder Backend Test Suite (Unit, Contract & Shared Fixtures)
-        title: Qoder Backend Test Suite (Unit, Contract & Shared Fixtures)
+        dir_name: Qoder Backend Test Suite
+        title: Qoder Backend Test Suite
         scope:
             - b3-qoder-backend/tests/
         source_files: []

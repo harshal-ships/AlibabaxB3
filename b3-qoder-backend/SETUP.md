@@ -26,12 +26,18 @@ Companion docs: `README.md` (architecture & admin API), `docs/IT-REQUEST.md` (wh
 | `ADMIN_API_TOKEN` | **Generate yourself**: `openssl rand -hex 32` | Protects this backend's own `/admin/*` API; ≥16 chars enforced |
 
 **PAT vs SA Key:** a Personal Access Token (console → Settings → Personal Access Tokens,
-starts with `pt-`) **cannot run this backend** — both token-issuance endpoints
-(`/serviceToken/exchange` and `/identities/{id}/service_account_tokens`) accept **only the
-SA Key**, and per-customer Identity SATs are the core of the isolation model.
+starts with `pt-`) **cannot run this backend in staging/prod** — both token-issuance
+endpoints (`/serviceToken/exchange` and `/identities/{id}/service_account_tokens`) accept
+**only the SA Key**, and per-customer Identity SATs are the core of the isolation model.
 
-But per the architecture spec (§03), **development and testing can use a PAT**. While
-waiting for the SA Key you can verify directly against the Forward API:
+Per the architecture spec (§03), **development and testing can use a PAT**. The backend
+supports this natively as a **local-only** mode: set `QODER_PAT=pt-...` in `.env` with
+`ENVIRONMENT=local` and leave `QODER_SA_KEY` empty. The PAT is then used directly as the
+bearer for the Forward APIs, with a startup warning that per-Identity SAT isolation is
+disabled (all callers share one credential) and `revoke()` is rejected. The SA Key always
+takes precedence when set; startup **fails** if `QODER_PAT` is set in `staging`/`prod`.
+
+While waiting for the SA Key you can also verify credentials directly against the Forward API:
 
 ```bash
 export QODER_PAT="pt-..."
@@ -42,7 +48,7 @@ curl -s https://api.qoder.com/api/v1/forward/environments -H "Authorization: Bea
 With a PAT you can also create Templates/Sessions manually and exercise SSE streaming,
 custom-tool callbacks, and inspect exact `session.usage` / `agent.message` payload shapes
 (useful for confirming the flagged assumptions in `usage/recorder.py`) — without touching
-the backend's SA-Key-only production auth.
+the SA-Key-only production auth.
 
 Optional (custom tools / MCP bridge): `B3_BUSINESS_API_BASE_URL` + `B3_BUSINESS_API_TOKEN`
 (internal business API), `MCP_WORKSPACE_TOKEN` / `MCP_IDENTITY_TOKENS` (Vault bearer tokens).
@@ -146,7 +152,7 @@ docker run -d --name b3-backend -p 8080:8080 \
 | Symptom | Cause / fix |
 | --- | --- |
 | Startup validation error | Missing required env var or `ADMIN_API_TOKEN` < 16 chars — check `.env` |
-| `admin SAT exchange failed: HTTP 401` | Bad/revoked SA Key, or a PAT was used instead — SA Key required |
+| `admin SAT exchange failed: HTTP 401` | Bad/revoked SA Key — check `QODER_SA_KEY` (PATs are only used when it is unset, in local mode) |
 | Bootstrap returns 400 | `QODER_ENVIRONMENT_ID` / `QODER_MODEL` not set or not valid for your account |
 | `GET /readyz` → 503 | DB unreachable — check `DATABASE_URL` / volume |
 | No reply to WhatsApp | Connector UUID wrong, or template bootstrap not run; check logs (console format) |

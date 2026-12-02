@@ -69,6 +69,7 @@ class UsageReconciler:
         self._catchup_hours = catchup_hours
         self._tolerance = tolerance
         self._clock = clock
+        self._template_id: str | None = None  # resolved once, not every hour
         self.last_report: dict | None = None
 
     async def reconcile_hour(self, start: datetime, end: datetime) -> dict | None:
@@ -121,13 +122,14 @@ class UsageReconciler:
             }
         templates: list[dict] = []
         if self._settings.qoder_environment_id and self._settings.qoder_model:
-            template_id = await self._admin.ensure_template(
-                name=self._settings.qoder_template_name,
-                model=self._settings.qoder_model,
-                environment_id=self._settings.qoder_environment_id,
-            )
+            if self._template_id is None:
+                self._template_id = await self._admin.ensure_template(
+                    name=self._settings.qoder_template_name,
+                    model=self._settings.qoder_model,
+                    environment_id=self._settings.qoder_environment_id,
+                )
             templates = await self._admin.list_template_usage(
-                start_at, end_at, template_ids=[template_id]
+                start_at, end_at, template_ids=[self._template_id]
             )
         snapshots = await self._ledger.session_totals_by_identity()
         report = {

@@ -11,8 +11,12 @@ Verified against agentduet 1.1.0b13:
   inside session.keep_alive() so a turn longer than the 60s idle TTL keeps it.
 - Replies echo msg.conversation (never build one) and reuse ONE client_msg_id
   across re-sends so the server dedups.
-- Retryable sends: OutboundOverflowError / RequestTimeoutError exceptions and
-  SendMessageResult failures with OUTBOUND_MSG_OVERFLOW -> backoff, same key.
+- Retryable sends: OutboundOverflowError / RequestTimeoutError / TransportError
+  exceptions and SendMessageResult failures with OUTBOUND_MSG_OVERFLOW /
+  SERVER_DRAINING / REMOTE_ERROR -> backoff, same key.
+- Per-message/per-call failures are contained: the lease is released and the
+  error logged INSIDE the handler task; nothing escapes into the shared
+  TaskGroup (one failed turn must never cancel HTTP/voice/other users).
 - on_incoming_call: the SDK already detaches a task per notification (no bus
   blocking); we dispatch into the shared TaskGroup for unified shutdown.
   session.process_call(noti) claims the call; the relay answers it and runs
@@ -21,6 +25,7 @@ Verified against agentduet 1.1.0b13:
 
 import asyncio
 import logging
+from weakref import WeakValueDictionary
 
 from agentduet import (
     CallAudioConfig,
@@ -34,6 +39,7 @@ from agentduet import (
     Session,
     SessionManager,
     SessionManagerConfig,
+    TransportError,
     new_session_id,
 )
 
@@ -44,7 +50,11 @@ from b3_backend.voice.call_relay import VoiceCallService
 
 logger = logging.getLogger(__name__)
 
-_RETRYABLE_SEND_CODES = {MessageErrorCode.OUTBOUND_MSG_OVERFLOW}
+_RETRYABLE_SEND_CODES = {
+    MessageErrorCode.OUTBOUND_MSG_OVERFLOW,
+    MessageErrorCode.SERVER_DRAINING,
+    MessageErrorCode.REMOTE_ERROR,
+}
 
 
 def _wa_text(payload: dict) -> str | None:
@@ -86,8 +96,9 @@ class TelecomAdapter:
         self._voice = voice
         self._send_retry_delays = send_retry_delays
         # One lock per conversation: turns of one user stay serial (Forward
-        # 409 while processing), different users run concurrently.
-        self._locks: dict[str, asyncio.Lock] = {}
+        # 409 while processing), different users run concurrently. Weak values:
+        # idle conversations release their lock; in-flight tasks hold it alive.
+        self._locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 
     async def run(self, tg: asyncio.TaskGroup) -> None:
         async with SessionManager(self._config) as sm:
@@ -143,8 +154,9 @@ class TelecomAdapter:
             async with session.keep_alive():
                 await self._voice.run_call(call, external_id=noti.from_address.value)
         except Exception:
+            logger.exception("call %s failed; lease released for redelivery", noti.call_id)
             await self._dedup.release("telco_call", noti.call_id)
-            raise
+            return  # contained: never escape into the shared TaskGroup
         await self._dedup.mark_done("telco_call", noti.call_id)
 
     async def _handle_wa(
@@ -180,8 +192,9 @@ class TelecomAdapter:
                         if reply:
                             await self._send_reply(session, msg, reply)
             except Exception:
+                logger.exception("WA message %s failed; lease released for redelivery", msg.id)
                 await self._dedup.release("wa_msg", msg.id)
-                raise
+                return  # contained: never escape into the shared TaskGroup
             await self._dedup.mark_done("wa_msg", msg.id)
 
     async def _send_reply(
@@ -204,7 +217,7 @@ class TelecomAdapter:
                 result = await session.send_message(
                     outbound, client_msg_id=client_msg_id, conversation=msg.conversation
                 )
-            except (OutboundOverflowError, RequestTimeoutError) as exc:
+            except (OutboundOverflowError, RequestTimeoutError, TransportError) as exc:
                 if attempt >= len(self._send_retry_delays):
                     raise
                 logger.warning("WA send %s retryable error: %s", msg.id, exc)

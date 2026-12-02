@@ -1,7 +1,7 @@
 from functools import lru_cache
 from typing import Literal
 
-from pydantic import SecretStr, field_validator
+from pydantic import SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -23,6 +23,9 @@ class Settings(BaseSettings):
     qoder_realtime_voice: str | None = None
 
     qoder_sa_key: SecretStr | None = None
+    # §03: development/testing may use a PAT (pt-...) instead of the SA Key.
+    # LOCAL ONLY: startup fails if set in staging/prod; SA Key always wins.
+    qoder_pat: SecretStr | None = None
     qoder_api_base_url: str = "https://api.qoder.com"
     qoder_openapi_base_url: str = "https://openapi.qoder.sh"
     qoder_environment_id: str | None = None
@@ -88,6 +91,30 @@ class Settings(BaseSettings):
         if not 1 <= v <= 744:
             raise ValueError("USAGE_RECONCILE_CATCHUP_HOURS must be 1..744 (API window cap)")
         return v
+
+    @field_validator("qoder_pat", mode="before")
+    @classmethod
+    def _pat_empty_is_unset(cls, v: object) -> object:
+        # `QODER_PAT=` in .env must mean "unset", not SecretStr("").
+        if isinstance(v, str) and not v.strip():
+            return None
+        return v
+
+    @field_validator("qoder_pat")
+    @classmethod
+    def _pat_prefix(cls, v: SecretStr | None) -> SecretStr | None:
+        if v is not None and not v.get_secret_value().startswith("pt-"):
+            raise ValueError("QODER_PAT must be a personal access token starting with 'pt-'")
+        return v
+
+    @model_validator(mode="after")
+    def _pat_local_only(self) -> "Settings":
+        if self.qoder_pat is not None and self.environment != "local":
+            raise ValueError(
+                "QODER_PAT is local-only (§03 dev/testing); "
+                "use QODER_SA_KEY in staging/prod"
+            )
+        return self
 
 
 @lru_cache

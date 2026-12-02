@@ -178,13 +178,18 @@ class TurnService:
     ) -> str:
         identity_id, session_id = await self._resolve(external_id, conversation)
         structlog.contextvars.bind_contextvars(identity_id=identity_id, session_id=session_id)
-        await self._forward.submit_event(
+        submitted_ids = await self._forward.submit_event(
             identity_id,
             session_id,
             USER_MESSAGE,
             {"content": [{"type": "text", "text": text}]},
             idempotency_key=f"msg-{message_id}",
         )
+        if submitted_ids:
+            # §05 step 6: the created user.message id seeds Last-Event-ID, so
+            # the stream (and any gap-fill) starts AFTER our own submission.
+            expected = await self._cursors.get(session_id)
+            await self._cursors.advance(session_id, submitted_ids[0], expected=expected)
         collector = _ReplyCollector()
         executor = None
         if self._business is not None and self._outbox is not None:
@@ -200,15 +205,21 @@ class TurnService:
             self._forward, identity_id, session_id, custom_executor=executor
         )
 
+        consumer = SseConsumer(
+            self._forward, self._dedup, self._cursors, retry_delays=self._retry_delays
+        )
+
         async def handler(event: Event) -> None:
             await requires(event)
             collector.observe(event)
             if self._usage is not None:
                 await self._usage.observe(event, identity_id)
+            if collector.done.is_set():
+                # Stop INSIDE the handler: the consumer checks _stopped right
+                # after this event is durably done+cursor-advanced, so the turn
+                # unwinds immediately instead of stalling on the open stream.
+                consumer.stop()
 
-        consumer = SseConsumer(
-            self._forward, self._dedup, self._cursors, retry_delays=self._retry_delays
-        )
         task = asyncio.create_task(
             consumer.run(identity_id, session_id, handler), name=f"turn-{session_id}"
         )

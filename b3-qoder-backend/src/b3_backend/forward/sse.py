@@ -82,6 +82,8 @@ class SseConsumer:
                         identity_id, session_id, after_id=cursor
                     ):
                         cursor = await self._process(session_id, event, handler, cursor)
+                        if self._stopped.is_set():
+                            return  # terminal event arrived via gap-fill
                 async with self._client.stream(
                     identity_id, session_id, last_event_id=cursor
                 ) as source:

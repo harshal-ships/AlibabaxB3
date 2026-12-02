@@ -1,6 +1,6 @@
 schema_version: 1
 module_path: 383f80e1-f4ab-4e08-92ba-7e6b0889a511
-title: B3Networks Qoder Backend — AgentDuet-to-Qoder Bridge
+title: B3Networks Qoder Integration Backend
 scope:
     - b3-qoder-backend/
     - .gitignore

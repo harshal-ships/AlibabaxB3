@@ -1,25 +1,34 @@
 """SA Key -> Administrator SAT and per-Identity SATs.
 
-Verified contracts (architecture guide + Forward docs):
+Verified contracts (architecture guide + Forward docs + official auth docs):
 - Admin SAT: POST {openapi}/api/v1/serviceToken/exchange, Bearer SA Key,
+  grant_type=client_credentials, audience=qoder (both REQUIRED),
   scope "qca.access forward.access", ttl_seconds <= 43200.
 - Identity SAT: POST {api}/api/v1/forward/identities/{id}/service_account_tokens,
   Bearer SA Key (NOT the admin SAT), ttl_seconds; returns access_token + auth_token_id.
 - SAT strings live in process memory only; `issued_tokens` persists METADATA
   (auth_token_id, issued_at, expires_at, revoked_at) so revocation survives restarts.
+- §03 local dev fallback: with NO SA Key and ENVIRONMENT=local, a QODER_PAT
+  (pt-...) is used directly as the bearer for admin + Forward APIs. The SA Key
+  always takes precedence; PAT mode has no per-Identity isolation and cannot
+  revoke (the token-issuance/revoke endpoints reject PATs with 401).
 """
 
 import asyncio
+import logging
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from weakref import WeakValueDictionary
 
 import httpx
 from sqlalchemy import update
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from b3_backend.config import Settings
-from b3_backend.secrets.base import SecretsProvider
+from b3_backend.secrets.base import SecretNotFoundError, SecretsProvider
 from b3_backend.store.models import IssuedToken
+
+logger = logging.getLogger(__name__)
 
 SA_KEY_SECRET = "QODER_SA_KEY"
 ADMIN_SCOPE = "qca.access forward.access"
@@ -61,7 +70,22 @@ class TokenManager:
         self._sessions = sessions
         self._admin: _CachedToken | None = None
         self._identities: dict[str, _CachedToken] = {}
-        self._lock = asyncio.Lock()
+        self._lock = asyncio.Lock()  # admin SAT only
+        # Per-identity issuance locks: one user's minting never blocks another's.
+        # Weak values: in-flight callers hold the lock; idle entries evaporate.
+        self._identity_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+        # §03 local-only PAT fallback (Settings rejects QODER_PAT outside local).
+        self._pat: str | None = (
+            settings.qoder_pat.get_secret_value()
+            if settings.qoder_pat is not None and settings.environment == "local"
+            else None
+        )
+        if self._pat is not None and settings.qoder_sa_key is None:
+            logger.warning(
+                "QODER_PAT mode (local dev only): per-Identity SAT isolation is "
+                "disabled -- every caller shares one PAT; revoke() is unavailable. "
+                "Set QODER_SA_KEY for the real SAT flow."
+            )
 
     async def admin_sat(self) -> str:
         async with self._lock:
@@ -71,16 +95,25 @@ class TokenManager:
                 and now < self._admin.expires_at - timedelta(seconds=self._settings.sat_refresh_skew_seconds)
             ):
                 return self._admin.token
-            sa_key = await self._secrets.get(SA_KEY_SECRET)
+            try:
+                sa_key = await self._secrets.get(SA_KEY_SECRET)
+            except SecretNotFoundError:
+                if self._pat is not None:
+                    # §03 local dev: the PAT is itself the bearer; the exchange
+                    # endpoint only accepts SA Keys, so no minting happens.
+                    return self._pat
+                raise
             resp = await self._http.post(
                 f"{self._settings.qoder_openapi_base_url}/api/v1/serviceToken/exchange",
                 headers={"Authorization": f"Bearer {sa_key}"},
                 json={
+                    "grant_type": "client_credentials",
+                    "audience": "qoder",
                     "scope": ADMIN_SCOPE,
                     "ttl_seconds": self._settings.sat_ttl_seconds,
                 },
             )
-            if resp.status_code != 200:
+            if resp.status_code not in (200, 201):
                 raise TokenError(f"admin SAT exchange failed: HTTP {resp.status_code}")
             body = resp.json()
             token = body.get("access_token")
@@ -90,7 +123,8 @@ class TokenManager:
             return token
 
     async def identity_sat(self, identity_id: str) -> str:
-        async with self._lock:
+        lock = self._identity_locks.setdefault(identity_id, asyncio.Lock())
+        async with lock:
             now = _utcnow()
             cached = self._identities.get(identity_id)
             if (
@@ -98,7 +132,14 @@ class TokenManager:
                 and now < cached.expires_at - timedelta(seconds=self._settings.sat_refresh_skew_seconds)
             ):
                 return cached.token
-            sa_key = await self._secrets.get(SA_KEY_SECRET)
+            try:
+                sa_key = await self._secrets.get(SA_KEY_SECRET)
+            except SecretNotFoundError:
+                if self._pat is not None:
+                    # local PAT mode: one shared credential, no per-Identity
+                    # issuance and no issued_tokens metadata.
+                    return self._pat
+                raise
             ttl = self._settings.sat_ttl_seconds
             resp = await self._http.post(
                 f"{self._settings.qoder_api_base_url}/api/v1/forward"
@@ -156,7 +197,12 @@ class TokenManager:
         invalidates the Identity SAT immediately. Marks issued_tokens.revoked_at
         so the audit trail survives restarts.
         """
-        sa_key = await self._secrets.get(SA_KEY_SECRET)
+        try:
+            sa_key = await self._secrets.get(SA_KEY_SECRET)
+        except SecretNotFoundError as exc:
+            raise TokenError(
+                "revoke requires QODER_SA_KEY; local PAT mode cannot revoke tokens"
+            ) from exc
         resp = await self._http.post(
             f"{self._settings.qoder_api_base_url}/api/v1/forward"
             f"/service_account_tokens/{auth_token_id}/revoke",
@@ -165,11 +211,11 @@ class TokenManager:
         )
         if resp.status_code not in (200, 201, 204):
             raise TokenError(f"revoke {auth_token_id} failed: HTTP {resp.status_code}")
-        self._identities = {
-            identity_id: cached
-            for identity_id, cached in self._identities.items()
-            if cached.auth_token_id != auth_token_id
-        }
+        # In-place pops (no await between read and write): a dict REPLACEMENT
+        # here could drop tokens minted for other users during the revoke call.
+        for identity_id, cached in list(self._identities.items()):
+            if cached.auth_token_id == auth_token_id:
+                self._identities.pop(identity_id, None)
         if self._sessions is not None:
             async with self._sessions() as session, session.begin():
                 await session.execute(

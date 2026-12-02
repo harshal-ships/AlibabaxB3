@@ -10,6 +10,7 @@ CallClosedError/BufferFullError, sync on_hangup decorator, idempotent close).
 import asyncio
 import base64
 import json
+from http import HTTPStatus
 
 import httpx
 import numpy as np
@@ -48,11 +49,14 @@ class FakeAdmin:
 
 
 class FakeTokens:
+    def __init__(self) -> None:
+        self.invalidated: list[str] = []
+
     async def __call__(self, identity_id: str) -> str:
         return "sat-1"
 
     def invalidate(self, identity_id: str) -> None:
-        pass
+        self.invalidated.append(identity_id)
 
 
 class FakeCall:
@@ -388,3 +392,85 @@ async def test_ws_drop_reconnects_with_a_new_conversation(settings):
     ]
     assert call.closed == 1
     assert call.played_bytes() >= 1584  # audio survived the reconnect
+
+
+async def test_ws_401_invalidates_sat_before_rollover(settings):
+    """Expired/revoked SAT at rollover: the bad token must be dropped, not reused."""
+    paths: list[str] = []
+
+    async def process_request(connection, request):
+        if "conv_1" in request.path:
+            return connection.respond(HTTPStatus.UNAUTHORIZED, "expired SAT\n")
+        return None
+
+    async def handler(ws):
+        paths.append(ws.request.path)
+        await ws.send(json.dumps({"type": "voice.ready"}))
+        await ws.send(
+            json.dumps({"type": "audio.delta", "audio": _b64(_pcm(2400, 500))})
+        )
+        await ws.send(json.dumps({"type": "audio.done"}))
+        async for raw in ws:
+            frame = json.loads(raw)
+            if frame["type"] == "connection.close":
+                await ws.send(
+                    json.dumps(
+                        {"type": "connection.closed", "request_id": frame["request_id"]}
+                    )
+                )
+                return
+
+    async with serve(
+        handler, "127.0.0.1", 0, process_request=process_request
+    ) as server:
+        port = next(iter(server.sockets)).getsockname()[1]
+        call = FakeCall([_pcm(400, 300)])
+        async with httpx.AsyncClient() as http, respx.mock:
+            route = respx.post(
+                f"http://127.0.0.1:{port}/api/v1/forward/realtime/conversations"
+            ).mock(
+                side_effect=[
+                    httpx.Response(201, json={"id": "conv_1"}),
+                    httpx.Response(201, json={"id": "conv_2"}),
+                ]
+            )
+            tokens = FakeTokens()
+            forward = ForwardClient(
+                http,
+                tokens,  # pyright: ignore[reportArgumentType]
+                f"http://127.0.0.1:{port}",
+                on_auth_error=tokens.invalidate,
+                retry_delays=(0.0,),
+            )
+            service = VoiceCallService(
+                FakeAdmin(),  # pyright: ignore[reportArgumentType]
+                forward,
+                settings.model_copy(
+                    update={
+                        "qoder_environment_id": "env_1",
+                        "qoder_model": "ultimate",
+                        "qoder_api_base_url": f"http://127.0.0.1:{port}",
+                        "call_audio_sample_rate": CALL_RATE,
+                        "qoder_realtime_voice": "alloy",
+                    }
+                ),
+                tokens,
+                reconnect_delay=0.01,
+                play_retry_delay=0.001,
+            )
+
+            async def hangup_after_playback():
+                await _wait_until(lambda: call.played_bytes() >= 1584)
+                await call.hangup()
+
+            async with asyncio.TaskGroup() as tg:
+                tg.create_task(hangup_after_playback())
+                tg.create_task(
+                    asyncio.wait_for(service.run_call(call, external_id=CALLER), 10)  # pyright: ignore[reportArgumentType]
+                )
+
+    assert tokens.invalidated == ["idn_1"]  # WS handshake 401 dropped the cached SAT
+    assert route.call_count == 2
+    assert paths == ["/api/v1/forward/realtime?conversation_id=conv_2"]
+    assert call.closed == 1
+    assert call.played_bytes() >= 1584  # the call survived the auth rollover

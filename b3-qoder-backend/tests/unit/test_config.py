@@ -33,3 +33,52 @@ def test_admin_token_min_length(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("ADMIN_API_TOKEN", "short")
     with pytest.raises(ValidationError):
         Settings()  # pyright: ignore[reportCallIssue]
+
+
+@pytest.mark.usefixtures("required_env")
+def test_pat_accepted_in_local_without_sa_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("QODER_SA_KEY", raising=False)
+    settings = Settings(
+        _env_file=None,  # pyright: ignore[reportCallIssue]
+        environment="local",
+        qoder_pat="pt-test-token",
+    )
+    assert settings.qoder_pat is not None
+    assert settings.qoder_pat.get_secret_value() == "pt-test-token"
+    assert settings.qoder_sa_key is None
+
+
+@pytest.mark.usefixtures("required_env")
+@pytest.mark.parametrize("env", ["staging", "prod"])
+def test_pat_rejected_outside_local(env: str) -> None:
+    with pytest.raises(ValidationError, match="local-only"):
+        Settings(
+            _env_file=None,  # pyright: ignore[reportCallIssue]
+            environment=env,
+            qoder_pat="pt-test-token",
+        )
+
+
+@pytest.mark.usefixtures("required_env")
+def test_staging_without_pat_boots(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("QODER_PAT", raising=False)
+    settings = Settings(_env_file=None, environment="staging")  # pyright: ignore[reportCallIssue]
+    assert settings.qoder_pat is None
+
+
+@pytest.mark.usefixtures("required_env")
+def test_empty_pat_means_unset(monkeypatch: pytest.MonkeyPatch) -> None:
+    # `QODER_PAT=` in .env must not trip the local-only gate in staging.
+    monkeypatch.setenv("QODER_PAT", "")
+    settings = Settings(_env_file=None, environment="staging")  # pyright: ignore[reportCallIssue]
+    assert settings.qoder_pat is None
+
+
+@pytest.mark.usefixtures("required_env")
+def test_pat_requires_pt_prefix() -> None:
+    with pytest.raises(ValidationError, match="pt-"):
+        Settings(
+            _env_file=None,  # pyright: ignore[reportCallIssue]
+            environment="local",
+            qoder_pat="sa-not-a-pat",
+        )
