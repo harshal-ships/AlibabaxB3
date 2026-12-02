@@ -33,6 +33,17 @@ class Settings(BaseSettings):
     http_host: str = "0.0.0.0"
     http_port: int = 8080
     mcp_mount_path: str = "/mcp"
+    # Vault static_bearer credentials (§06/§13): workspace token = shared
+    # service credential (Administrator SAT-created); identity tokens map
+    # token -> external_id (Identity SAT-created, one per end user).
+    mcp_workspace_token: SecretStr | None = None
+    mcp_identity_tokens: dict[str, str] = {}
+    # Host header allowlist for DNS-rebinding protection when deployed behind
+    # a public domain; empty keeps the SDK localhost-only default.
+    mcp_allowed_hosts: list[str] = []
+
+    b3_business_api_base_url: str | None = None
+    b3_business_api_token: SecretStr | None = None
 
     session_silence_window_seconds: int = 1800
     dedup_processing_stale_seconds: int = 300

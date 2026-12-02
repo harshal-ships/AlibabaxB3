@@ -1,0 +1,1 @@
+"""Custom tool execution: caller-scoped business actions (M3)."""

@@ -9,10 +9,14 @@ run_forever), let in-flight handler tasks finish, dispose the engine.
 import asyncio
 import logging
 import signal
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 
 import httpx
 import uvicorn
 from fastapi import Depends, FastAPI
+from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
+from starlette.types import ASGIApp
 
 from b3_backend.admin.client import AdminClient
 from b3_backend.config import Settings, get_settings
@@ -20,23 +24,41 @@ from b3_backend.forward.client import ForwardClient
 from b3_backend.forward.turn import TurnService
 from b3_backend.http_api.admin import build_admin_router
 from b3_backend.http_api.auth import require_bearer
+from b3_backend.mcp_bridge.auth import registry_from_settings
+from b3_backend.mcp_bridge.server import build_mcp_app, build_server
 from b3_backend.secrets.env import EnvSecretsProvider
 from b3_backend.store.db import build_engine, build_sessionmaker
-from b3_backend.store.repos import CursorRepo, DedupRepo, MappingRepo
+from b3_backend.store.repos import CursorRepo, DedupRepo, MappingRepo, OutboxRepo
 from b3_backend.telecom.adapter import TelecomAdapter
 from b3_backend.tokens.manager import SA_KEY_SECRET, TokenManager
+from b3_backend.tools.business import BusinessClient
 
 logger = logging.getLogger(__name__)
 
 
-def build_app() -> FastAPI:
-    app = FastAPI(title="b3-qoder-backend", version="0.1.0")
+def build_app(
+    *,
+    mcp: ASGIApp | None = None,
+    mcp_path: str = "/mcp",
+    mcp_session_manager: StreamableHTTPSessionManager | None = None,
+) -> FastAPI:
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        # Mount skips the MCP sub-app lifespan; run its session manager here.
+        if mcp_session_manager is not None:
+            async with mcp_session_manager.run():
+                yield
+        else:
+            yield
+
+    app = FastAPI(title="b3-qoder-backend", version="0.1.0", lifespan=lifespan)
 
     @app.get("/healthz")
     async def healthz() -> dict[str, str]:
         return {"status": "ok"}
 
-    # M0+: /admin/* routers with Depends(require_bearer); /mcp mount.
+    if mcp is not None:
+        app.mount(mcp_path, mcp)
     return app
 
 
@@ -77,14 +99,51 @@ async def run(settings: Settings | None = None) -> None:
             settings.qoder_api_base_url,
             on_auth_error=tokens.invalidate,
         )
-        turn = TurnService(admin, forward, mapping, dedup, CursorRepo(sessions), settings)
+        business = (
+            BusinessClient(
+                http,
+                settings.b3_business_api_base_url,
+                token=(
+                    settings.b3_business_api_token.get_secret_value()
+                    if settings.b3_business_api_token is not None
+                    else None
+                ),
+            )
+            if settings.b3_business_api_base_url
+            else None
+        )
+        # Business MCP (§13 pilot): mounted only when the business API is set.
+        mcp_app: ASGIApp | None = None
+        mcp_manager: StreamableHTTPSessionManager | None = None
+        if business is not None:
+            mcp_server = build_server(business)
+            mcp_app = build_mcp_app(
+                mcp_server,
+                registry_from_settings(settings),
+                allowed_hosts=settings.mcp_allowed_hosts,
+            )
+            mcp_manager = mcp_server.session_manager
+        turn = TurnService(
+            admin,
+            forward,
+            mapping,
+            dedup,
+            CursorRepo(sessions),
+            settings,
+            business=business,
+            outbox=OutboxRepo(sessions),
+        )
         telecom = TelecomAdapter(settings, turn=turn, dedup=dedup)
 
         async def _serve_http() -> None:
             try:
-                api = build_app()
+                api = build_app(
+                    mcp=mcp_app,
+                    mcp_path=settings.mcp_mount_path,
+                    mcp_session_manager=mcp_manager,
+                )
                 api.include_router(
-                    build_admin_router(admin, settings),
+                    build_admin_router(admin, settings, forward),
                     dependencies=[Depends(require_bearer)],
                 )
                 server = _Server(

@@ -12,7 +12,8 @@ from b3_backend.admin.client import AdminClient
 from b3_backend.forward.client import ForwardClient, ForwardError
 from b3_backend.forward.turn import TurnService
 from b3_backend.store.models import Session
-from b3_backend.store.repos import CursorRepo, DedupRepo, MappingRepo
+from b3_backend.store.repos import CursorRepo, DedupRepo, MappingRepo, OutboxRepo
+from b3_backend.tools.business import BusinessClient
 
 BASE = "https://api.qoder.com/api/v1/forward"
 
@@ -53,7 +54,15 @@ def _end_turn(event_id: str, session_id: str = "sess_1") -> dict:
     }
 
 
-def _service(http, settings, session_maker, *, timeout: int = 5) -> tuple[TurnService, MappingRepo]:
+def _service(
+    http,
+    settings,
+    session_maker,
+    *,
+    timeout: int = 5,
+    business: BusinessClient | None = None,
+    outbox: OutboxRepo | None = None,
+) -> tuple[TurnService, MappingRepo]:
     tokens = FakeTokens()
     mapping = MappingRepo(session_maker)
     admin = AdminClient(http, tokens, mapping, "https://api.qoder.com", retry_delays=(0.0,))  # pyright: ignore[reportArgumentType]
@@ -72,6 +81,8 @@ def _service(http, settings, session_maker, *, timeout: int = 5) -> tuple[TurnSe
         DedupRepo(session_maker),
         CursorRepo(session_maker),
         settings,
+        business=business,
+        outbox=outbox,
         retry_delays=(0.0, 0.0, 0.0),
     )
     return service, mapping
@@ -214,3 +225,111 @@ async def test_turn_timeout_raises_forward_error(settings, session_maker):
             await service.run_turn(
                 external_id="628120000111", conversation="conv_1", text="Hi", message_id="m4"
             )
+
+
+async def test_custom_tool_event_executes_and_posts_result_inside_turn(settings, session_maker):
+    """requires_action -> CustomToolExecutor -> user.custom_tool_result, in-turn."""
+    mapping = MappingRepo(session_maker)
+    await mapping.save_identity("628120000111", "idn_1")
+    await mapping.save_session("sess_1", "idn_1", "conv_1")
+    order = {"order_id": "o1", "customer_id": "628120000111", "status": "shipped"}
+    async with httpx.AsyncClient() as http, respx.mock:
+        biz = respx.get("https://business.internal/orders/o1").mock(
+            return_value=httpx.Response(200, json=order)
+        )
+        _stream, submit = _mock_turn_api(
+            "sess_1",
+            {
+                "id": "evt_t",
+                "type": "agent.custom_tool_use",
+                "session_id": "sess_1",
+                "name": "lookup_order",
+                "input": {"order_id": "o1"},
+            },
+            {
+                "id": "evt_ra",
+                "type": "session.status_idle",
+                "session_id": "sess_1",
+                "stop_reason": {"type": "requires_action", "event_ids": ["evt_t"]},
+            },
+            _agent_message("evt_a", "Your order shipped"),
+            _end_turn("evt_i"),
+        )
+        service, _ = _service(
+            http,
+            settings,
+            session_maker,
+            business=BusinessClient(http, "https://business.internal"),
+            outbox=OutboxRepo(session_maker),
+        )
+        reply = await service.run_turn(
+            external_id="628120000111",
+            conversation="conv_1",
+            text="where is my order",
+            message_id="m5",
+        )
+
+    assert reply == "Your order shipped"
+    # the business call was scoped to the session's end user
+    assert biz.calls[0].request.url.params["customer_id"] == "628120000111"
+    tool_posts = [
+        json.loads(call.request.content)["events"][0]
+        for call in submit.calls
+        if json.loads(call.request.content)["events"][0]["type"] == "user.custom_tool_result"
+    ]
+    assert len(tool_posts) == 1
+    assert tool_posts[0]["custom_tool_use_id"] == "evt_t"
+    assert json.loads(tool_posts[0]["content"][0]["text"]) == order
+
+
+async def test_outreach_tool_sends_via_bound_callback_inside_turn(settings, session_maker):
+    mapping = MappingRepo(session_maker)
+    await mapping.save_identity("628120000111", "idn_1")
+    await mapping.save_session("sess_1", "idn_1", "conv_1")
+    sent: list[tuple[str, str]] = []
+
+    async def outreach(text: str, client_msg_id: str) -> None:
+        sent.append((text, client_msg_id))
+
+    async with httpx.AsyncClient() as http, respx.mock:
+        _stream, submit = _mock_turn_api(
+            "sess_1",
+            {
+                "id": "evt_t",
+                "type": "agent.custom_tool_use",
+                "session_id": "sess_1",
+                "name": "send_whatsapp_message",
+                "input": {"text": "Your refund is approved"},
+            },
+            {
+                "id": "evt_ra",
+                "type": "session.status_idle",
+                "session_id": "sess_1",
+                "stop_reason": {"type": "requires_action", "event_ids": ["evt_t"]},
+            },
+            _agent_message("evt_a", "Done"),
+            _end_turn("evt_i"),
+        )
+        service, _ = _service(
+            http,
+            settings,
+            session_maker,
+            business=BusinessClient(http, "https://business.internal"),
+            outbox=OutboxRepo(session_maker),
+        )
+        reply = await service.run_turn(
+            external_id="628120000111",
+            conversation="conv_1",
+            text="refund please",
+            message_id="m6",
+            outreach=outreach,
+        )
+
+    assert reply == "Done"
+    assert sent == [("Your refund is approved", "tool-evt_t")]
+    tool_posts = [
+        json.loads(call.request.content)["events"][0]
+        for call in submit.calls
+        if json.loads(call.request.content)["events"][0]["type"] == "user.custom_tool_result"
+    ]
+    assert json.loads(tool_posts[0]["content"][0]["text"]) == {"status": "sent"}

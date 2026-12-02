@@ -5,7 +5,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from b3_backend.store.models import Dedup, Identity, Session, SseCursor
+from b3_backend.store.models import Dedup, Identity, Session, SseCursor, ToolOutbox
 
 
 def _utcnow() -> datetime:
@@ -19,7 +19,7 @@ def _as_utc(value: datetime) -> datetime:
 
 def _insert_ignore(
     session: AsyncSession,
-    model: type[Dedup] | type[SseCursor] | type[Identity],
+    model: type[Dedup] | type[SseCursor] | type[Identity] | type[ToolOutbox],
     values: dict[str, object],
     index_elements: list[str],
 ) -> Insert:
@@ -241,10 +241,46 @@ class MappingRepo:
 
 class OutboxRepo:
     """tool_outbox: claim by tool_event_id PK; result written before
-    user.custom_tool_result is posted; posting is retry-safe."""
+    user.custom_tool_result is posted; posting is retry-safe.
+
+    claim() inserts a 'pending' row if new and returns the stored row: a
+    'done' row carries the durable result, so redelivery after a crash
+    between action and post replays the POST, never the business action.
+    """
 
     def __init__(self, sessions: async_sessionmaker) -> None:
         self._sessions = sessions
+
+    async def claim(self, tool_event_id: str, session_id: str, tool_name: str) -> ToolOutbox:
+        now = _utcnow()
+        async with self._sessions() as session, session.begin():
+            stmt = _insert_ignore(
+                session,
+                ToolOutbox,
+                {
+                    "tool_event_id": tool_event_id,
+                    "session_id": session_id,
+                    "tool_name": tool_name,
+                    "status": "pending",
+                    "created_at": now,
+                    "updated_at": now,
+                },
+                ["tool_event_id"],
+            )
+            await session.execute(stmt)
+            return (
+                await session.execute(
+                    select(ToolOutbox).where(ToolOutbox.tool_event_id == tool_event_id)
+                )
+            ).scalar_one()
+
+    async def complete(self, tool_event_id: str, result: dict) -> None:
+        async with self._sessions() as session, session.begin():
+            await session.execute(
+                update(ToolOutbox)
+                .where(ToolOutbox.tool_event_id == tool_event_id)
+                .values(status="done", result=result, updated_at=_utcnow())
+            )
 
 
 class LedgerRepo:

@@ -28,7 +28,9 @@ from b3_backend.forward.client import ForwardClient, ForwardError
 from b3_backend.forward.events import AGENT_MESSAGE, SESSION_STATUS_IDLE, USER_MESSAGE, Event
 from b3_backend.forward.handlers import RequiresActionHandler
 from b3_backend.forward.sse import SseConsumer
-from b3_backend.store.repos import CursorRepo, DedupRepo, MappingRepo
+from b3_backend.store.repos import CursorRepo, DedupRepo, MappingRepo, OutboxRepo
+from b3_backend.tools.business import BusinessClient
+from b3_backend.tools.executor import CustomToolExecutor, Outreach, ToolContext
 
 logger = logging.getLogger(__name__)
 
@@ -64,6 +66,8 @@ class TurnService:
         cursors: CursorRepo,
         settings: Settings,
         *,
+        business: BusinessClient | None = None,
+        outbox: OutboxRepo | None = None,
         retry_delays: tuple[float, ...] = (1.0, 2.0, 4.0),
     ) -> None:
         self._admin = admin
@@ -72,6 +76,8 @@ class TurnService:
         self._dedup = dedup
         self._cursors = cursors
         self._settings = settings
+        self._business = business
+        self._outbox = outbox
         self._retry_delays = retry_delays
         self._template_id: str | None = None
         self._template_lock = asyncio.Lock()
@@ -111,12 +117,20 @@ class TurnService:
         return identity_id, new_id
 
     async def run_turn(
-        self, *, external_id: str, conversation: str, text: str, message_id: str
+        self,
+        *,
+        external_id: str,
+        conversation: str,
+        text: str,
+        message_id: str,
+        outreach: Outreach | None = None,
     ) -> str:
         """Submit one user.message and return the agent reply for the turn.
 
         Caller serializes turns per conversation (Forward returns 409 while a
         session is processing); message_id keys the submit idempotently.
+        outreach, when bound, lets the agent send WhatsApp messages to THIS
+        caller's conversation only (M3 send_whatsapp_message tool).
         """
         identity_id, session_id = await self._resolve(external_id, conversation)
         await self._forward.submit_event(
@@ -127,7 +141,19 @@ class TurnService:
             idempotency_key=f"msg-{message_id}",
         )
         collector = _ReplyCollector()
-        requires = RequiresActionHandler(self._forward, identity_id, session_id)
+        executor = None
+        if self._business is not None and self._outbox is not None:
+            context = ToolContext(
+                identity_id=identity_id,
+                session_id=session_id,
+                external_id=external_id,
+                conversation=conversation,
+                outreach=outreach,
+            )
+            executor = CustomToolExecutor(self._outbox, self._forward, self._business, context)
+        requires = RequiresActionHandler(
+            self._forward, identity_id, session_id, custom_executor=executor
+        )
 
         async def handler(event: Event) -> None:
             await requires(event)

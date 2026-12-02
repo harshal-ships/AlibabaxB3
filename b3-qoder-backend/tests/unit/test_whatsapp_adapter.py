@@ -60,10 +60,14 @@ class FakeTurn:
         self.gates: dict[str, asyncio.Event] = {}
         self.probe_results: list[bool] = []
         self.probe: Any = None
+        self.outreach: dict[str, Any] = {}
 
-    async def run_turn(self, *, external_id: str, conversation: str, text: str, message_id: str):
+    async def run_turn(
+        self, *, external_id: str, conversation: str, text: str, message_id: str, outreach=None
+    ):
         self.calls.append((external_id, conversation, text, message_id))
         self.order.append(message_id)
+        self.outreach[message_id] = outreach
         if self.probe is not None:
             self.probe_results.append(self.probe())
         if self.blocking:
@@ -204,6 +208,23 @@ async def test_turn_runs_inside_keep_alive(settings, session_maker):
         await sm.handler(_msg("m1"))
     assert turn.probe_results == [True]
     assert session.alive == 0  # block exited cleanly
+
+
+async def test_outreach_sends_to_callers_conversation_with_tool_key(settings, session_maker):
+    turn = FakeTurn()
+    adapter, sm, session = _adapter(settings, session_maker, turn)
+    async with asyncio.TaskGroup() as tg:
+        adapter.register_handlers(sm, tg)  # pyright: ignore[reportArgumentType]
+        await sm.handler(_msg("m1"))
+    outreach = turn.outreach["m1"]
+    assert outreach is not None  # bound by the adapter, not by tool arguments
+    await outreach("Proactive update", "tool-ev1")
+    assert len(session.sent) == 2  # reply + outreach
+    outbound, client_msg_id, conversation = session.sent[1]
+    assert outbound.data["to"] == SENDER  # caller only, never an arbitrary recipient
+    assert outbound.data["text"] == {"body": "Proactive update"}
+    assert client_msg_id == "tool-ev1"
+    assert conversation == "conv_1"
 
 
 @pytest.mark.parametrize(

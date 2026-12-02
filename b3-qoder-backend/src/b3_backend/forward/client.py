@@ -27,6 +27,8 @@ from b3_backend.forward.events import Event
 
 logger = logging.getLogger(__name__)
 
+MAX_UPLOAD_BYTES = 500 * 1024 * 1024  # §10 hard upload limit (500 MiB)
+
 
 class ForwardError(RuntimeError):
     def __init__(self, message: str, *, status_code: int | None = None, code: str | None = None):
@@ -101,6 +103,8 @@ class ForwardClient:
         json: dict | None = None,
         params: dict | None = None,
         idempotency_key: str | None = None,
+        files: dict | None = None,
+        form: dict | None = None,
     ) -> httpx.Response:
         url = self._base + path
         headers = {"Authorization": f"Bearer {await self._token_provider(identity_id)}"}
@@ -109,7 +113,9 @@ class ForwardClient:
         refreshed = False
         attempt = 0
         while True:
-            resp = await self._http.request(method, url, headers=headers, json=json, params=params)
+            resp = await self._http.request(
+                method, url, headers=headers, json=json, params=params, files=files, data=form
+            )
             if resp.status_code == 401 and not refreshed:
                 refreshed = True
                 self.refresh_auth(identity_id)
@@ -140,17 +146,50 @@ class ForwardClient:
         template_id: str,
         *,
         budget: int | None = None,
+        file_ids: list[str] | None = None,
         idempotency_key: str,
     ) -> str:
         body: dict[str, Any] = {"template_id": template_id, "identity_id": identity_id}
         if budget is not None:
             body["budget"] = budget
+        if file_ids:
+            # §10 Session binding: resources array, mounted at /data/workspace/<name>.
+            # ASSUMPTION (contract lane): POST /sessions accepts resources like Managed.
+            body["resources"] = [{"type": "file", "file_id": fid} for fid in file_ids]
         resp = await self._request(
             "POST", "/sessions", identity_id, json=body, idempotency_key=idempotency_key
         )
         if resp.status_code in (200, 201):
             return resp.json()["id"]
         raise self._error(resp, "create_session")
+
+    async def upload_file(
+        self,
+        identity_id: str,
+        content: bytes,
+        filename: str,
+        *,
+        content_type: str = "application/octet-stream",
+        idempotency_key: str | None = None,
+    ) -> str:
+        """§10: POST /files multipart upload (up to 500 MiB) -> file_… id.
+
+        Bind the returned id via create_session(file_ids=...), the Template
+        files map, or identity_config.files.
+        """
+        if len(content) > MAX_UPLOAD_BYTES:
+            raise ForwardError("file exceeds the 500 MiB upload limit")
+        resp = await self._request(
+            "POST",
+            "/files",
+            identity_id,
+            files={"file": (filename, content, content_type)},
+            form={"name": filename},
+            idempotency_key=idempotency_key,
+        )
+        if resp.status_code in (200, 201):
+            return resp.json()["id"]
+        raise self._error(resp, "upload_file")
 
     async def submit_event(
         self,

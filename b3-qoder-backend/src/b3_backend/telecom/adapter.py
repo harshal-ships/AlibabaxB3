@@ -127,11 +127,17 @@ class TelecomAdapter:
                         participant=msg.from_address,
                     )
                     async with session.keep_alive():
+                        # Agent-initiated outreach is bound to THIS caller's
+                        # conversation; the tool cannot name another recipient.
+                        async def outreach(text: str, client_msg_id: str) -> None:
+                            await self._send_reply(session, msg, text, client_msg_id=client_msg_id)
+
                         reply = await self._turn.run_turn(
                             external_id=msg.from_address.value,
                             conversation=conversation,
                             text=text,
                             message_id=msg.id,
+                            outreach=outreach,
                         )
                         if reply:
                             await self._send_reply(session, msg, reply)
@@ -140,8 +146,11 @@ class TelecomAdapter:
                 raise
             await self._dedup.mark_done("wa_msg", msg.id)
 
-    async def _send_reply(self, session: Session, msg: IncomingMessage, text: str) -> None:
-        client_msg_id = f"wa-reply-{msg.id}"  # SAME key across re-sends: server dedups
+    async def _send_reply(
+        self, session: Session, msg: IncomingMessage, text: str, *, client_msg_id: str | None = None
+    ) -> None:
+        # SAME key across re-sends of one logical message: server dedups.
+        client_msg_id = client_msg_id if client_msg_id is not None else f"wa-reply-{msg.id}"
         outbound = SendWAMessage(
             api_version=self._settings.wa_api_version,
             data={
