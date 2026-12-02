@@ -1,0 +1,1 @@
+No build or runtime — the file is a static HTML artifact intended to be served directly or opened in a browser. Development/testing of the underlying integration uses the Python `qca` SDK with `ServiceAccountCredential.from_env(region="global", scopes=["qca.access", "forward.access"])` against `https://api.qoder.com/api/v1/forward`.

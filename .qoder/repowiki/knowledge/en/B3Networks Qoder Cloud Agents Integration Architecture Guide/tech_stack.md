@@ -1,0 +1,1 @@
+Pure HTML/CSS/SVG documentation page using Google Fonts (Barlow Semi Condensed, IBM Plex Sans, IBM Plex Mono) and CSS custom properties for a dark theme with `prefers-color-scheme` and `[data-theme="dark"]` overrides; no JavaScript or build step.

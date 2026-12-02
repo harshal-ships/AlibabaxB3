@@ -1,0 +1,1 @@
+Standalone HTML architecture guide describing how B3Networks integrates AgentDuet with Alibaba Cloud's Qoder Cloud Agents in Forward Mode, covering authentication, multi-user sessions, tools, voice, observability and usage audit.
