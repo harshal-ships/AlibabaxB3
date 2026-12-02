@@ -23,9 +23,11 @@ This document provides the project overview for the B3Networks Qoder Integration
 Key goals:
 - Move the agent runtime to a fully managed cloud service while keeping AgentDuet as the telecom access plane.
 - Provide secure, short-lived authentication per user and per administrative operation.
-- Support multiple channels including messaging and real-time voice.
+- Support the in-scope channels: WhatsApp (`WA`) messaging and Virtual Number / Telco Voice (`TELCO`) calls, via the `agentduet==1.1.0b13` Python SDK.
 - Enable tool integration via custom tools and MCP services.
 - Offer administrative functions for templates, identities, usage, and policy configuration.
+
+**Channel scope**: WhatsApp and Telco voice are in scope. DDUET / BaChat (`DDUET`, `SendDduetMessage` and related SDK APIs) is **out of scope** and excluded from this integration; there is no SMS channel.
 
 Target audience:
 - Telecom operators integrating AI agents into existing telecom systems.
@@ -61,8 +63,8 @@ D --> J["MCP Connector<br/>Credentials from Vault"]
 - [B3Networks Qoder Integration Architecture.html:120-200](file://B3Networks Qoder Integration Architecture.html#L120-L200)
 
 ## Core Components
-- Channels: Telkomsel network and WhatsApp Business Account provide user access points.
-- AgentDuet: Telecom layer managing numbers, voice, messaging, sessions, and connections.
+- Channels: Telkomsel virtual numbers (voice) and WhatsApp Business Account provide user access points.
+- AgentDuet: Telecom layer managing numbers, voice, messaging, sessions, and connections; accessed from the Backend Server through the `agentduet==1.1.0b13` Python SDK (`SessionManager` / `Session` / `Call`).
 - Backend Server: Integration service implementing the AgentDuet SDK adapter, identity/session mapping, forward client, tool handlers, token manager, and admin module.
 - Qoder Cloud Agents: Fully managed runtime in Forward Mode providing the forward layer, agent loop, model catalog, sessions/events, sandbox, files/memory/drive, usage aggregation, policies, and vault.
 - Business Systems: Orders, CRM, and internal APIs accessed via custom tools and MCP services.

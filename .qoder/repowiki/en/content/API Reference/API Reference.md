@@ -22,7 +22,7 @@ This document provides a comprehensive API reference for the B3Networks Qoder In
 - RESTful APIs for administrative functions (template management, identity administration, usage analytics)
 - Qoder Cloud Agents Forward API integration endpoints and authentication
 - WebSocket API specifications for real-time voice conversations and event streaming
-- AgentDuet SDK integration points and callback mechanisms
+- AgentDuet SDK integration points (persistent-connection notifications; no webhooks)
 - Endpoint specifications with HTTP methods, URL patterns, headers, parameters, and response formats
 - Authentication requirements, rate limiting policies, and error codes
 - Practical client implementation examples and common integration patterns
@@ -316,7 +316,7 @@ BE-->>AD : Reply forwarded
   - AgentDuet initiates inbound messages to Backend Server; Backend Server manages Identity and Session lifecycle.
 - Custom Tools
   - Executed by Backend Server through AgentDuet SDK; deduplicated by tool call event ID to ensure one business action per call.
-- Callback Mechanisms
+- Turn-Resume Signals
   - For requires_action, Backend Server expects user.custom_tool_result or user.tool_confirmation to continue the turn.
 - Message Delivery and Call Control
   - AgentDuet session actions (message delivery, session start, call end) are exposed as custom tools executed by Backend Server using AgentDuet API key.
@@ -387,7 +387,7 @@ F --> SES
 - [B3Networks Qoder Integration Architecture.html:136-195](file://B3Networks%20Qoder%20Integration%20Architecture.html#L136-L195)
 
 ## Conclusion
-The B3Networks Qoder Integration provides a robust set of REST and WebSocket APIs for managing Templates, Identities, Sessions, and Events, along with real-time voice capabilities and comprehensive usage analytics. Proper authentication via Administrator and Identity SATs, careful handling of Idempotency-Key, and adherence to retry and stream recovery practices ensure reliable integrations. The AgentDuet SDK enables seamless callback mechanisms and custom tool execution, while MCP and built-in tools extend agent capabilities.
+The B3Networks Qoder Integration provides a robust set of REST and WebSocket APIs for managing Templates, Identities, Sessions, and Events, along with real-time voice capabilities and comprehensive usage analytics. Proper authentication via Administrator and Identity SATs, careful handling of Idempotency-Key, and adherence to retry and stream recovery practices ensure reliable integrations. The AgentDuet SDK delivers inbound notifications over its persistent SessionManager connection and supports custom tool execution, while MCP and built-in tools extend agent capabilities.
 
 ## Appendices
 

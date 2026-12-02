@@ -147,25 +147,26 @@ BS-->>AD : Deliver text or trigger actions
 - [B3Networks Qoder Integration Architecture.html:120-203](file://B3Networks Qoder Integration Architecture.html#L120-L203)
 
 ### Audio Format Handling and Streaming
-- Transport: WebSocket over WSS for low-latency bidirectional audio.
-- Codec and sampling: PCM16 at 16 kHz or 24 kHz.
+- Transport: two WebSocket legs — the AgentDuet SDK's per-call media connection (raw PCM bytes) and WSS to the Qoder Realtime API (Base64 JSON frames).
+- Codec and sampling: PCM16. The AgentDuet leg runs at `CallAudioConfig.sample_rate` (8000/16000/24000 Hz); the Realtime leg expects 16 kHz input and emits 24 kHz output.
 - Directionality:
-  - Upstream: AgentDuet call audio forwarded to the Realtime API.
-  - Downstream: Spoken replies streamed back to AgentDuet for playback.
-- Non-audio data: Transcripts and background work events are delivered via SSE.
+  - Upstream: `call.caller.audio_stream()` chunks forwarded to the Realtime API as `audio.append`.
+  - Downstream: `audio.delta` spoken replies sent back via `call.send_audio()` for playback.
+- Non-audio data: transcripts (`transcript.delta`/`transcript.final`) and background work events arrive on the same Realtime WebSocket; Qoder Forward Session events (text/tool trace) are consumed separately via SSE.
 
 Optimization considerations:
 - Keep audio payload size small and consistent to minimize jitter.
 - Use adaptive buffering to absorb network variance while preserving conversational latency.
-- Avoid unnecessary transcoding; pass PCM16 directly to reduce CPU overhead.
+- Avoid unnecessary transcoding; pass PCM16 directly where rates match, and resample only where the AgentDuet and Realtime rates differ.
+- On barge-in, `await call.clear_send_audio_buffer()` drops queued outgoing audio instantly; throttle the producer on `BufferFullError`.
 
 **Section sources**
 - [B3Networks Qoder Integration Architecture.html:120-203](file://B3Networks Qoder Integration Architecture.html#L120-L203)
 
 ### Telephony Integration and Call Routing Logic
-- AgentDuet provides the telecom surface: numbers, voice, messaging, and connection/session management.
+- AgentDuet provides the telecom surface: numbers, voice, messaging, and connection/session management, consumed through `agentduet==1.1.0b13` (WhatsApp `WA` and Telco voice `TELCO` in scope; DDUET out of scope).
 - The Backend Server acts as the integration adapter:
-  - Receives inbound sessions from AgentDuet
+  - Claims inbound calls from `@sm.on_incoming_call` via `session.process_call(noti)` (10-second claim window; unclaimed calls follow the connector's `call_fallback` policy)
   - Maps external user identifiers to Forward identity IDs
   - Maps conversations to session IDs
   - Relays audio between the call and the Realtime API
@@ -215,6 +216,7 @@ Quality assurance measures:
   - The Forward Client implements retry with backoff for SSE consumption and session operations.
 - Network resilience:
   - Reconnect WSS for audio streaming upon transient failures.
+  - On the AgentDuet leg, a lost voice connection ends the call: `on_hangup` fires and in-flight commands raise `CallClosedError` — clean up rather than retry on the same call. The SessionManager control link auto-reconnects independently (backoff ≤1–8 s).
   - Graceful degradation: fall back to text-based interactions if audio path fails.
 - Observability:
   - Emit logs and metrics for connection states, retries, and error codes.

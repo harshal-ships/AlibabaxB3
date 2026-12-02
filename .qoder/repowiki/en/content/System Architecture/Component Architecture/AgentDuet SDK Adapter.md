@@ -17,7 +17,9 @@
 9. [Conclusion](#conclusion)
 
 ## Introduction
-This document explains the AgentDuet SDK Adapter component within the B3Networks integration architecture. The adapter is the Backend Server’s telecom integration layer that connects AgentDuet (the telecom access provider for phone numbers, messaging, and voice) to Qoder Cloud Agents in Forward Mode. It abstracts AgentDuet SDK functionality, manages channel connections such as WhatsApp and Voice, processes inbound and outbound messages, and relays call audio between AgentDuet and the Qoder Realtime API.
+This document explains the AgentDuet SDK Adapter component within the B3Networks integration architecture. The adapter is the Backend Server’s telecom integration layer that connects AgentDuet (the telecom access provider for phone numbers, messaging, and voice) to Qoder Cloud Agents in Forward Mode. It uses the `agentduet==1.1.0b13` Python SDK (Python 3.12+), processes inbound and outbound WhatsApp messages, and relays call audio between AgentDuet Telco voice calls and the Qoder Realtime API.
+
+**Channel scope**: WhatsApp (`Network.WA`) and Virtual Number / Telco Voice (`Network.TELCO`) are in scope. DDUET / BaChat (`Network.DDUET`, `SendDduetMessage`, DDUET media/function-call/handover APIs) exists in the SDK but is **out of scope** and must not be used by this integration.
 
 The scope covers:
 - Role of the AgentDuet SDK Adapter as the integration bridge
@@ -111,11 +113,15 @@ The adapter encapsulates communication with AgentDuet and orchestrates:
 - Coordination with other Backend Server components: mapper, forward client, tool handlers, and token manager
 
 Implementation characteristics:
-- Uses the AgentDuet SDK for inbound sessions and text replies
-- Manages call audio relay for real-time voice interactions
+- Holds one `SessionManager` for the life of the process: `async with SessionManager(config) as sm:` connects (`__aenter__`), then `await sm.run_forever()` starts delivery and runs until shutdown. `start()` alone only begins delivery — it does not connect.
+- Config via `SessionManagerConfig.create(api_key=..., connector_uuid=..., call_audio=CallAudioConfig(sample_rate=...))` from `AGENTDUET_API_KEY` / `AGENTDUET_CONNECTOR_UUID`
+- Registers `@sm.on_incoming_message` (WhatsApp) and `@sm.on_incoming_call` (Telco voice) before starting delivery; notifications arriving in between are buffered, not dropped
+- Opens per-subscriber sessions with `await sm.open_session(msg.session_id or new_session_id(), msg.subscriber_id)`; claims calls with `session.process_call(noti)` within the 10-second claim window
+- Sends replies with `session.send_message(SendWAMessage(...), conversation=msg.conversation)`; checks `SendMessageResult.success` and owns retries with a stable `client_msg_id`
+- Relays call audio: `call.caller.audio_stream()` → Qoder Realtime `audio.append`; Realtime `audio.delta` → `call.send_audio()`; `call.clear_send_audio_buffer()` on interruption; `CallClosedError` is the normal stop signal
 - Delegates session creation and event streaming to the Forward Client
 - Executes business logic and AgentDuet session actions via Tool Handlers
-- Relies on the Token Manager for secure, short-lived authentication
+- Relies on the Token Manager for secure, short-lived authentication to Qoder (the AgentDuet leg authenticates with its own API key)
 
 ```mermaid
 classDiagram
@@ -156,11 +162,11 @@ AgentDuetSDKAdapter --> TokenManager : "uses tokens"
 **Section sources**
 - [B3Networks Qoder Integration Architecture.html:120-203](file://B3Networks Qoder Integration Architecture.html#L120-L203)
 
-### Messaging Flow (WhatsApp and Other Text Channels)
+### Messaging Flow (WhatsApp)
 Messaging follows a direct conversation pattern:
 - The Backend Server sends message text as user.message to the Session
 - The agent responds with agent.message
-- The Backend Server delivers the agent.message reply through AgentDuet
+- The Backend Server delivers the agent.message reply through `session.send_message(SendWAMessage(...))`, echoing the inbound `conversation`
 
 ```mermaid
 flowchart TD
@@ -185,7 +191,7 @@ Reply --> End(["Outbound Delivered"])
 Voice uses the Realtime API beta path:
 - The Backend Server relays audio between the AgentDuet call and the Qoder Realtime API
 - Cloud Agents handles speech in both directions and runs background work from the Template
-- PCM16 audio at 16 kHz or 24 kHz is transported over WebSocket
+- The AgentDuet leg carries PCM16 at a `CallAudioConfig.sample_rate` of 8000/16000/24000 Hz; the Qoder Realtime leg expects 16 kHz input and emits 24 kHz output, so the adapter resamples where rates differ
 
 ```mermaid
 sequenceDiagram
@@ -234,7 +240,7 @@ Forward-->>Qoder : "Continue session processing"
 - [B3Networks Qoder Integration Architecture.html:120-203](file://B3Networks Qoder Integration Architecture.html#L120-L203)
 
 ### Channel Patterns Summary
-- Messaging (WhatsApp and other text channels): Direct Conversation pattern where the Backend Server sends user.message and delivers agent.message through AgentDuet
+- Messaging (WhatsApp): Direct Conversation pattern where the Backend Server sends user.message and delivers agent.message through the AgentDuet SDK
 - Voice: Realtime Conversation (Beta) pattern where the Backend Server relays audio between AgentDuet and the Forward Realtime API
 - Voice (real-time voice model of choice): Task Delegation pattern where a real-time voice model handles the call and delegates lookup/transaction tasks to Cloud Agents via tool calls
 - Agent-Initiated Outreach: Custom Tool pattern where the agent calls a template-declared custom tool and the Backend Server opens a session and sends the message through the AgentDuet SDK
@@ -279,9 +285,9 @@ Adapter --> Realtime["Qoder Realtime API"]
 
 ## Troubleshooting Guide
 Common connectivity and operational issues:
-- Inbound session not received: Verify AgentDuet webhook or SDK subscription and ensure the adapter is running and listening
-- Text reply not delivered: Confirm the adapter is calling the AgentDuet SDK to send replies and that identity/session mapping resolves correctly
-- Voice call drops: Check WebSocket stability to the Realtime API and PCM16 frame handling; validate network bandwidth and jitter
+- Inbound session not received: Verify the `SessionManager` is connected (`async with` entered) and delivery started (`run_forever()` / `start()`), handlers are registered, and `AGENTDUET_API_KEY` / `AGENTDUET_CONNECTOR_UUID` are correct. There are no webhooks — inbound arrives over the SDK's persistent connection.
+- Text reply not delivered: Check `SendMessageResult.error_code` (`REMOTE_ERROR`, `QUOTA_EXCEEDED`, `SEND_IN_PROGRESS`, …); confirm the session was opened for `msg.subscriber_id` and the reply reuses a stable `client_msg_id` on retries
+- Voice call drops: Check WebSocket stability to the Realtime API and PCM16 frame handling; on the AgentDuet side a lost voice link surfaces as `CallClosedError` and `on_hangup` — treat as the stop signal. Unclaimed calls follow the connector's `call_fallback` policy
 - Tool execution failures: Inspect Tool Handler logs and business API responses; ensure correct input schemas and error propagation
 - Authentication errors: Validate SA Key retrieval and token issuance; confirm Administrator SAT and Identity SAT scopes are correct
 

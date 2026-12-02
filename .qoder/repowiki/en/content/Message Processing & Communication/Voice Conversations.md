@@ -186,15 +186,17 @@ Closed --> [*]
 - [B3Networks Qoder Integration Architecture.html:1200-1400](file://B3Networks%20Qoder%20Integration%20Architecture.html#L1200-L1400)
 
 ### Audio Format Handling and Quality Considerations
-- Input format: PCM16, 16 kHz, mono, Base64-encoded.
-- Output format: PCM16, 24 kHz, mono, Base64-encoded.
-- Frame size: Client messages up to 256 KiB.
+- Qoder Realtime input format: PCM16, 16 kHz, mono, Base64-encoded (`audio.append`).
+- Qoder Realtime output format: PCM16, 24 kHz, mono, Base64-encoded (`audio.delta`).
+- AgentDuet call leg (agentduet==1.1.0b13): raw PCM bytes (no Base64) at `CallAudioConfig.sample_rate` — one of 8000, 16000 or 24000 Hz; per-party isolated streams via `call.caller.audio_stream()` / `call.callee.audio_stream()`, outbound via `call.send_audio()`.
+- Frame size: Realtime client messages up to 256 KiB.
 - Latency targets: Time from end of caller speech to first audio.delta should be measured and optimized.
 - Quality considerations:
   - Maintain consistent frame sizes to reduce jitter.
-  - Avoid excessive buffering; process frames promptly.
-  - Use appropriate sample rate conversion if needed (input 16 kHz to output 24 kHz).
-  - Monitor network conditions and implement retry/backoff for reconnections.
+  - Avoid excessive buffering; process frames promptly. The SDK's inbound queue (`inbound_queue_maxsize`, default 1000 chunks) drops the oldest chunk when a consumer is slow.
+  - Resample between the AgentDuet call rate and the Realtime rates where they differ (e.g. SDK leg at 16 kHz for input; upsample 24 kHz output only if the call leg runs below 24 kHz).
+  - On interruption (`playback.interrupt` from Realtime), call `await call.clear_send_audio_buffer()` so the agent stops talking immediately; `send_audio()` raises `BufferFullError` when the outgoing ring buffer is full.
+  - Monitor network conditions and implement retry/backoff for reconnections. A lost AgentDuet voice link raises `CallClosedError` and fires `on_hangup` — the normal stop signal.
 
 Optimization techniques:
 - Stream small, frequent frames to minimize latency.
@@ -206,8 +208,8 @@ Optimization techniques:
 - [B3Networks Qoder Integration Architecture.html:1200-1400](file://B3Networks%20Qoder%20Integration%20Architecture.html#L1200-L1400)
 
 ### Phone Numbers and Call Routing Logic
-- Channels include Telkomsel Network (NGage Number) and WhatsApp.
-- AgentDuet provides telecom access and session/connection management.
+- Channels include Telkomsel virtual numbers (Telco voice, `Network.TELCO`) and WhatsApp (`Network.WA`). DDUET / BaChat is out of scope.
+- AgentDuet provides telecom access and session/connection management; the Backend Server claims inbound calls with `session.process_call(noti)` within 10 seconds and answers with `await call.answer()`.
 - Voice conversations use the same Template and Identity as messaging channels.
 - Call routing:
   - Inbound/outbound calls are handled by AgentDuet.

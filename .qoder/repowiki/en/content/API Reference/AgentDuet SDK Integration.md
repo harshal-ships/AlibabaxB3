@@ -3,295 +3,387 @@
 <cite>
 **Referenced Files in This Document**
 - [B3Networks Qoder Integration Architecture.html](file://B3Networks%20Qoder%20Integration%20Architecture.html)
+
+**External Sources**
+- [AgentDuet SDK 1.1.0b13 on PyPI](https://pypi.org/project/agentduet/1.1.0b13/)
+- [agentduet-adapters (model adapters)](https://github.com/AgentDuet/agentduet-adapters)
 </cite>
 
 ## Table of Contents
-1. [Introduction](#introduction)
-2. [Project Structure](#project-structure)
-3. [Core Components](#core-components)
-4. [Architecture Overview](#architecture-overview)
-5. [Detailed Component Analysis](#detailed-component-analysis)
-6. [Dependency Analysis](#dependency-analysis)
-7. [Performance Considerations](#performance-considerations)
-8. [Troubleshooting Guide](#troubleshooting-guide)
-9. [Conclusion](#conclusion)
-10. [Appendices](#appendices)
+1. [Introduction and Scope](#introduction-and-scope)
+2. [Installation and Requirements](#installation-and-requirements)
+3. [Core Objects](#core-objects)
+4. [Authentication](#authentication)
+5. [WhatsApp Messaging](#whatsapp-messaging)
+6. [Telco Voice Calls](#telco-voice-calls)
+7. [Audio Configuration and Interruption](#audio-configuration-and-interruption)
+8. [VoiceAgent and Model Adapters](#voiceagent-and-model-adapters)
+9. [Trigger Conditions and Call Fallback](#trigger-conditions-and-call-fallback)
+10. [Error Handling](#error-handling)
+11. [Delivery Semantics and Failure Modes](#delivery-semantics-and-failure-modes)
+12. [Integration with Qoder Cloud Agents](#integration-with-qoder-cloud-agents)
 
-## Introduction
-This document explains how to integrate the AgentDuet SDK for telecom channels (WhatsApp, SMS, Voice), covering integration points, callback mechanisms, phone number management, message routing, and call handling. It provides guidance on implementing custom handlers per channel, processing inbound messages, sending outbound communications, configuring channel-specific options, handling errors, testing strategies, platform considerations, and best practices for reliable telecom integrations.
+## Introduction and Scope
 
-## Project Structure
-The repository contains a single architecture overview artifact that describes the integration design and components relevant to AgentDuet SDK usage. The documentation below synthesizes those architectural elements into actionable integration guidance.
+The AgentDuet Python SDK (`agentduet`, imported as `agentduet`) connects the Backend Server to B3Networks' telecom access layer: incoming and outgoing phone calls with real-time bidirectional PCM audio, and WhatsApp messaging. One `SessionManager` connection delivers both call and message notifications, and a single `Session` can carry a call and messages with the same customer.
+
+**Integration scope for this project:**
+
+| Channel | Network enum | Status |
+|---|---|---|
+| WhatsApp messaging | `Network.WA` | **In scope** — inbound and outbound text via `SendWAMessage` |
+| Virtual Number / Telco Voice | `Network.TELCO` | **In scope** — inbound and outbound calls with PCM audio relay |
+| DDUET / BaChat (Nexus chat relay) | `Network.DDUET` | **Out of scope** — the SDK supports it (`SendDduetMessage`, `msg.dduet`, DDUET media/function-call/handover APIs), but this integration must not use it. Ignore all DDUET-specific SDK surface. |
+
+There is no SMS channel, no webhook subscription, and no phone-number provisioning API in this SDK. Numbers, WhatsApp Business Accounts and connector configuration are managed at [agentduet.com](https://agentduet.com); the SDK only consumes them through a connector identified by `AGENTDUET_CONNECTOR_UUID`.
+
+**Section sources**
+- [AgentDuet SDK 1.1.0b13 README](https://pypi.org/project/agentduet/1.1.0b13/)
+- [B3Networks Qoder Integration Architecture.html — Integration Scope](file://B3Networks%20Qoder%20Integration%20Architecture.html)
+
+## Installation and Requirements
+
+```bash
+pip install agentduet==1.1.0b13
+```
+
+- Requires **Python 3.12+**.
+- Runtime dependencies: `websockets>=15.0,<16`, `httpx>=0.27,<1`, `abxbus>=2.4,<3` (plus `tzdata` on Windows).
+- Optional model adapters for `VoiceAgent` live in the separate Apache-2.0 package `agentduet-adapters` (Gemini Live, xAI Grok Voice, Alibaba Qwen-Omni, Amazon Nova Sonic):
+
+```bash
+pip install "agentduet[adapters]"               # experimentation: every adapter
+pip install --pre "agentduet-adapters[gemini]"  # production: only the provider you call
+```
+
+Credentials come from the environment: `AGENTDUET_API_KEY` and `AGENTDUET_CONNECTOR_UUID` (optionally `AGENTDUET_BASE_URL` to point at a non-production server).
+
+**Section sources**
+- [AgentDuet SDK 1.1.0b13 on PyPI](https://pypi.org/project/agentduet/1.1.0b13/)
+
+## Core Objects
+
+The SDK has three moving parts, driven through three objects:
+
+1. **`SessionManager`** — one persistent control connection per process. Authenticates, keeps a heartbeat, reconnects automatically, and delivers incoming call/message notifications at the **connector** level.
+2. **`Session`** — an ephemeral, per-subscriber handle opened with `await sm.open_session(session_id, subscriber_id)`. Carries calls (`process_call` / `make_call`) and outbound messages (`send_message`). `session_id` is any unique string you choose; reusing it continues a conversation.
+3. **`Call`** — a voice call with its own lazily-opened media connection. Two parties (`caller`, `callee`) plus the agent (your code); the agent listens via per-party `audio_stream()` and speaks via `send_audio()`.
 
 ```mermaid
 graph TB
-subgraph "AgentDuet SDK"
-A["SDK Core"]
-B["Channel Adapters<br/>WhatsApp | SMS | Voice"]
-C["Router & Dispatcher"]
-D["Telecom Abstraction Layer"]
+subgraph "Backend Server process"
+SM["SessionManager<br/>one control connection"]
+S1["Session (subscriber A)"]
+S2["Session (subscriber B)"]
+C1["Call<br/>voice media connection"]
 end
-subgraph "Your Application"
-E["Custom Handlers"]
-F["Business Logic"]
-G["Storage / State"]
-end
-subgraph "External Telecom Providers"
-H["WhatsApp Provider"]
-I["SMS Provider"]
-J["Voice Provider"]
-end
-A --> B
-B --> C
-C --> D
-D --> H
-D --> I
-D --> J
-E --> C
-F --> E
-G --> E
+AD["AgentDuet server"]
+SM --> AD
+SM --> S1
+SM --> S2
+S1 --> C1
 ```
 
-[No sources needed since this diagram shows conceptual workflow, not actual code structure]
+Lifecycle: hold the manager inside `async with SessionManager(config) as sm:` — `__aenter__` connects; `start()` only begins notification delivery (idempotent, called for you by `run_forever()`). Register `@sm.on_incoming_call` / `@sm.on_incoming_message` handlers before `run_forever()` (or `start()`); notifications arriving in between are buffered (1000 frames), not dropped.
 
-## Core Components
-- Channel Adapters: Encapsulate provider-specific protocols and credentials for WhatsApp, SMS, and Voice. They translate between SDK events and provider APIs.
-- Router & Dispatcher: Routes inbound events to appropriate handlers based on channel, phone number, and message type. Dispatches outbound requests through the correct adapter.
-- Telecom Abstraction Layer: Normalizes phone numbers, formats payloads, manages retries, rate limits, and error mapping across providers.
-- Custom Handlers: Your application logic that processes inbound messages and composes outbound responses per business rules.
+Key `SessionManager` members:
 
-Key responsibilities:
-- Phone number management: registration, validation, provisioning, and lifecycle.
-- Message routing: inbound event classification and handler selection; outbound request orchestration.
-- Call handling: session lifecycle, media control, and state transitions for voice calls.
+| Member | Description |
+|---|---|
+| `@on_incoming_call` | Receives `IncomingCallNotification` per incoming call |
+| `@on_outgoing_call` | Receives `OutgoingCallNotification` for calls the subscriber places outside the SDK (requires `outbound_call` trigger) |
+| `@on_incoming_message` | Receives `IncomingMessage` per inbound message (WA in scope) |
+| `await open_session(session_id, subscriber_id, *, participant=None)` | Returns a `Session`; `participant` adopts that party's slot immediately |
+| `await list_sessions(...)` | Active sessions for observability (`list[SessionInfo]`) |
+| `await setup_trigger_conditions(config)` | Absolute replacement of server-side routing configuration |
+| `await run_forever(install_signal_handlers=True)` | Start delivery and run until interrupted; pass `False` if the app owns SIGINT/SIGTERM |
+| `await disconnect()` | Idempotent shutdown; called automatically on `async with` exit |
+
+Key `Session` members (in-scope surface):
+
+| Member | Description |
+|---|---|
+| `await process_call(noti)` | Claim a notified call; returns a ready `Call`. **Claim within 10 seconds** of the notification |
+| `await make_call(dest, *, conversation=None)` | Create an outbound `Call` to an `Address` in `CallState.NEW`; then `dial()` |
+| `await send_message(msg, *, client_msg_id=None, conversation=None)` | Send a `SendWAMessage`; returns `SendMessageResult`. `client_msg_id` is the idempotency key |
+| `async with keep_alive(interval=20.0)` | Keeps an adopted session slot alive past the server's idle TTL |
+
+`Address` is a frozen network+value pair: `Address.telco("+15551234567")` or `Address.whatsapp(value)`. (`Address.dduet(...)` exists in the SDK but is out of scope.)
 
 **Section sources**
-- [B3Networks Qoder Integration Architecture.html:1-200](file://B3Networks%20Qoder%20Integration%20Architecture.html#L1-L200)
+- [AgentDuet SDK 1.1.0b13 README — Architecture, API Reference](https://pypi.org/project/agentduet/1.1.0b13/)
 
-## Architecture Overview
-The integration follows a layered approach:
-- Inbound path: Provider -> Adapter -> SDK Core -> Router -> Handler -> Business Logic -> Storage/State.
-- Outbound path: Business Logic -> Handler -> Router -> Adapter -> Provider.
+## Authentication
 
-```mermaid
-sequenceDiagram
-participant Provider as "Provider (WhatsApp/SMS/Voice)"
-participant Adapter as "Channel Adapter"
-participant SDK as "SDK Core"
-participant Router as "Router & Dispatcher"
-participant Handler as "Custom Handler"
-participant App as "Business Logic"
-Provider->>Adapter : "Inbound Event"
-Adapter->>SDK : "Normalized Event"
-SDK->>Router : "Dispatch Event"
-Router->>Handler : "Invoke Handler"
-Handler->>App : "Process Message"
-App-->>Handler : "Response Payload"
-Handler->>Router : "Outbound Request"
-Router->>Adapter : "Send via Adapter"
-Adapter->>Provider : "Deliver Message/Call"
+All three modes go through `SessionManagerConfig.create()`:
+
+| Mode | Arguments | Notes |
+|---|---|---|
+| API key | `api_key=`, `connector_uuid=` | The mode used by the Backend Server |
+| mTLS | `cert_path=`, `key_path=` | Client certificate; credential never leaves TLS |
+| Access token | `token_provider=` | Zero-arg sync/async callable returning a bearer token; called fresh before every connect and authenticated HTTP request; never cached by the SDK |
+
+```python
+from agentduet import SessionManagerConfig, CallAudioConfig
+import os
+
+config = SessionManagerConfig.create(
+    api_key=os.getenv("AGENTDUET_API_KEY"),
+    connector_uuid=os.getenv("AGENTDUET_CONNECTOR_UUID"),
+    call_audio=CallAudioConfig(sample_rate=16000),
+)
 ```
 
-**Diagram sources**
-- [B3Networks Qoder Integration Architecture.html:1-200](file://B3Networks%20Qoder%20Integration%20Architecture.html#L1-L200)
-
-## Detailed Component Analysis
-
-### Phone Number Management
-- Registration and Provisioning: Register numbers with providers via the SDK’s telecom abstraction layer. Validate E.164 format and map to internal identifiers.
-- Lifecycle: Track status (active, pending, suspended) and reconcile with provider states.
-- Routing Keys: Use normalized phone numbers as primary keys for routing decisions and conversation context.
-
-Best practices:
-- Always normalize incoming numbers to E.164 before routing.
-- Cache provider capabilities per number to optimize routing and fallbacks.
-- Implement idempotent registration to handle retries safely.
+`base_url=` (or `AGENTDUET_BASE_URL`) overrides the production endpoint; explicit argument wins over the environment variable. The SDK warns when an API key or bearer token is paired with a non-loopback `ws://` URL. A `token_provider` failure raises `TokenProviderError` (subclass of `AuthenticationError`) at the operation that asked for the token: `async with` entry on first connect, `run_forever()` on a terminal reconnect failure, or the individual HTTP call.
 
 **Section sources**
-- [B3Networks Qoder Integration Architecture.html:1-200](file://B3Networks%20Qoder%20Integration%20Architecture.html#L1-L200)
+- [AgentDuet SDK 1.1.0b13 README — Authentication](https://pypi.org/project/agentduet/1.1.0b13/)
 
-### Message Routing and Processing
-- Classification: Determine channel type, direction (inbound/outbound), and message subtype (text, media, interactive).
-- Handler Selection: Choose a handler by channel + phone number + message type. Support default handlers for unregistered routes.
-- Enrichment: Attach metadata such as conversation ID, timestamp, and source provider.
+## WhatsApp Messaging
 
-```mermaid
-flowchart TD
-Start(["Inbound Event"]) --> Classify["Classify Channel & Type"]
-Classify --> SelectHandler["Select Handler"]
-SelectHandler --> Validate["Validate Payload"]
-Validate --> Valid{"Valid?"}
-Valid --> |No| ErrorPath["Map Error & Retry/Reject"]
-Valid --> |Yes| Process["Invoke Handler"]
-Process --> Compose["Compose Response"]
-Compose --> Send["Route Outbound"]
-Send --> End(["Done"])
-ErrorPath --> End
+Inbound WhatsApp messages arrive via `@sm.on_incoming_message` as `IncomingMessage`:
+
+| Field | Description |
+|---|---|
+| `id` | Server-generated message id — **dedup inbound on this** |
+| `subscriber_id` | Your business identity; pass to `open_session()` |
+| `from_address` | The customer (`Address` on `Network.WA`); your reply target |
+| `to_address` | You (same value as `subscriber_id`) |
+| `network` | `Network.WA` for WhatsApp; unknown channels parse to `Network.UNKNOWN` — branch with an explicit `else` |
+| `payload` | The raw WhatsApp webhook `content` node as a dict; shape depends on message type (text, button, image, …) |
+| `session_id` | The session the server bound the message to, or `None` while the sender is anonymous |
+| `conversation` | Opaque per-customer id derived by the server, stable forever. **Echo it back, never construct one** |
+
+Outbound reply — open a session for the subscriber and send a `SendWAMessage` whose `data` is a WhatsApp Cloud API send payload:
+
+```python
+from agentduet import IncomingMessage, SendWAMessage, new_session_id
+
+@sm.on_incoming_message
+async def on_message(msg: IncomingMessage):
+    session = await sm.open_session(msg.session_id or new_session_id(), msg.subscriber_id)
+    result = await session.send_message(
+        SendWAMessage(
+            api_version="v23.0",
+            data={
+                "messaging_product": "whatsapp",
+                "type": "text",
+                "to": msg.from_address.value,
+                "text": {"body": "Thanks, we got your message!"},
+            },
+        ),
+        conversation=msg.conversation,  # echo it back; never build one yourself
+    )
+    if not result.success:
+        logger.error("Send failed: %s (%s)", result.error_code, result.error_content)
 ```
 
-**Diagram sources**
-- [B3Networks Qoder Integration Architecture.html:1-200](file://B3Networks%20Qoder%20Integration%20Architecture.html#L1-L200)
+Outbound retry is **application-owned** (the SDK never auto-retries sends):
+
+- Reuse the same `client_msg_id` on every re-send of one logical message; the server dedups by it (a completed send replays its original result).
+- On `SEND_IN_PROGRESS`, back off and retry with the same `client_msg_id`.
+- On `TransportError`, retry after the connection re-establishes, same `client_msg_id`.
+- A re-send after an ambiguous failure may duplicate downstream — size retries accordingly.
 
 **Section sources**
-- [B3Networks Qoder Integration Architecture.html:1-200](file://B3Networks%20Qoder%20Integration%20Architecture.html#L1-L200)
+- [AgentDuet SDK 1.1.0b13 README — Reply to a WhatsApp message, Outbound retry](https://pypi.org/project/agentduet/1.1.0b13/)
 
-### Call Handling (Voice)
-- Session Lifecycle: Connect -> Media Negotiation -> Active -> Hold/Resume -> Disconnect.
-- Control Plane: Manage call state, transfer, conference, and recording flags.
-- Error Recovery: Handle network drops, provider timeouts, and invalid media streams with backoff and reconnection.
+## Telco Voice Calls
 
-```mermaid
-stateDiagram-v2
-[*] --> Idle
-Idle --> Connecting : "initiate_call()"
-Connecting --> Active : "media_ok"
-Connecting --> Failed : "error"
-Active --> Holding : "hold()"
-Holding --> Active : "resume()"
-Active --> Disconnected : "hangup()"
-Holding --> Disconnected : "hangup()"
-Failed --> Idle : "retry or abort"
-Disconnected --> [*]
+### Answering an incoming call
+
+```python
+from agentduet import IncomingCallNotification, new_session_id, CallClosedError
+
+@sm.on_incoming_call
+async def on_call(noti: IncomingCallNotification):
+    session = await sm.open_session(new_session_id(), noti.subscriber_id)
+    call = await session.process_call(noti)   # claim within the 10-second window
+
+    @call.on_hangup
+    def on_hangup(evt):
+        logger.info("Call %s hung up", call.id)
+
+    if not await call.answer():
+        return
+    try:
+        async for chunk in call.caller.audio_stream():
+            await call.send_audio(chunk)      # replace with the AI/Realtime bridge
+    except CallClosedError:
+        pass                                  # caller hung up mid-send: normal end
 ```
 
-**Diagram sources**
-- [B3Networks Qoder Integration Architecture.html:1-200](file://B3Networks%20Qoder%20Integration%20Architecture.html#L1-L200)
+`IncomingCallNotification` carries `call_id`, `subscriber_id`, `from_address` (external caller), `to_address` (you), `network`, `created_at` (unix seconds), `session_id` and `conversation`. For inbound calls `caller` = the external participant, `callee` = your subscriber. An unclaimed call triggers the connector's `call_fallback` policy; a late or second claim raises `CallNotFoundError`.
 
-**Section sources**
-- [B3Networks Qoder Integration Architecture.html:1-200](file://B3Networks%20Qoder%20Integration%20Architecture.html#L1-L200)
+### Placing an outbound call
 
-### Channel-Specific Configuration
+```python
+from agentduet import Address, new_session_id
 
-#### WhatsApp
-- Credentials: App ID, token, webhook secret.
-- Webhooks: Subscribe to message, delivery, and status events.
-- Templates: Pre-approve templates for outbound notifications; include variables and locale.
-- Media: Supported types and size limits; prefer CDN links for large assets.
-
-Configuration checklist:
-- Enable required webhooks and verify signatures.
-- Set up template library and versioning.
-- Configure retry policies and dead-letter queues for failed deliveries.
-
-**Section sources**
-- [B3Networks Qoder Integration Architecture.html:1-200](file://B3Networks%20Qoder%20Integration%20Architecture.html#L1-L200)
-
-#### SMS
-- Sender IDs: Alphanumeric vs numeric sender IDs per region.
-- Encoding: Unicode support and concatenation for long messages.
-- Delivery Reports: Map provider delivery statuses to SDK events.
-
-Configuration checklist:
-- Register sender IDs and test deliverability per country.
-- Handle encoding and segmentation correctly.
-- Monitor delivery reports and reconcile failures.
-
-**Section sources**
-- [B3Networks Qoder Integration Architecture.html:1-200](file://B3Networks%20Qoder%20Integration%20Architecture.html#L1-L200)
-
-#### Voice
-- SIP/WebRTC endpoints: Configure STUN/TURN if applicable.
-- IVR/Media: Play prompts, collect DTMF, record sessions.
-- Compliance: Consent capture, retention policies, and encryption.
-
-Configuration checklist:
-- Validate endpoint reachability and media paths.
-- Implement consent and compliance checks before call initiation.
-- Provide graceful fallbacks when media fails.
-
-**Section sources**
-- [B3Networks Qoder Integration Architecture.html:1-200](file://B3Networks%20Qoder%20Integration%20Architecture.html#L1-L200)
-
-### Implementing Custom Handlers
-- Interface: Define a handler contract per channel with methods for inbound processing and outbound composition.
-- Context: Receive enriched context including phone number, channel, message type, and conversation state.
-- Idempotency: Ensure handlers are idempotent to tolerate retries and duplicates.
-
-Implementation steps:
-- Register handlers with the router keyed by channel and phone number patterns.
-- Validate inputs and reject malformed payloads early.
-- Emit telemetry and metrics for observability.
-
-**Section sources**
-- [B3Networks Qoder Integration Architecture.html:1-200](file://B3Networks%20Qoder%20Integration%20Architecture.html#L1-L200)
-
-### Sending Outbound Communications
-- Build payload using SDK abstractions; let adapters handle provider specifics.
-- Route via the router to ensure correct adapter selection.
-- Track status and update conversation state upon delivery or failure.
-
-Error handling patterns:
-- Transient errors: Retry with exponential backoff and jitter.
-- Permanent errors: Fail fast, log details, and alert operators.
-- Partial failures: Compensating actions (e.g., cancel scheduled follow-ups).
-
-**Section sources**
-- [B3Networks Qoder Integration Architecture.html:1-200](file://B3Networks%20Qoder%20Integration%20Architecture.html#L1-L200)
-
-## Dependency Analysis
-High-level dependencies among components:
-- Adapters depend on provider SDKs and configuration.
-- Router depends on handler registry and phone number normalization utilities.
-- Telecom abstraction layer depends on adapters and shared utilities (validation, retries).
-
-```mermaid
-graph LR
-Router["Router & Dispatcher"] --> HandlerRegistry["Handler Registry"]
-Router --> AdapterSelector["Adapter Selector"]
-AdapterSelector --> WA["WhatsApp Adapter"]
-AdapterSelector --> SMS["SMS Adapter"]
-AdapterSelector --> VOICE["Voice Adapter"]
-TelecomAbstraction["Telecom Abstraction Layer"] --> AdapterSelector
-TelecomAbstraction --> Utils["Validation & Utilities"]
+session = await sm.open_session(new_session_id(), "your-subscriber-id")
+call = await session.make_call(Address.telco("+15551234567"))
+if await call.dial(ring_time_seconds=30):
+    async for chunk in call.callee.audio_stream():
+        await call.send_audio(chunk)
 ```
 
-**Diagram sources**
-- [B3Networks Qoder Integration Architecture.html:1-200](file://B3Networks%20Qoder%20Integration%20Architecture.html#L1-L200)
+`call.origin` decides the verb: `CallOrigin.AGENT` (built by `make_call`) → `dial()`; `CallOrigin.SUBSCRIBER` / `CallOrigin.PARTICIPANT` (claimed notifications) → `answer()`. `dial()` raises `CallStateError` on the wrong origin.
+
+### Call commands
+
+All command methods return a truthy-on-success `CommandResult` (`success`, `error_code`, `error_message`, `payload`) — check the return value rather than catching exceptions for operational failures:
+
+| Command | Effect |
+|---|---|
+| `answer()` | Answer an incoming call |
+| `dial(ring_time_seconds=60)` | Ring an outbound call; falsy with `CALL_UNANSWERED` / `TIMEOUT` if unanswered |
+| `connect(ring_time_seconds=60)` | 3-way conference (caller + callee + agent); agent starts in spy mode |
+| `whisper()` / `barge()` / `spy()` | After `connect()`: speak to subscriber only / everyone / no one |
+| `disconnect()` | End the call for all parties |
+| `close()` | Release the agent; after `connect()` the two parties stay connected |
+| `send_audio(pcm)` / `clear_send_audio_buffer()` | Queue outgoing audio / drop it instantly on interruption |
+| `to_json()` / `Call.from_json(...)` | Cross-node call handoff, valid only in `CallState.NEW` |
+
+Events: `@call.on_hangup` (payload `None`) and `@call.on_call_event(CallEvent.ERROR)` (dict with `error_code`, optional `error_message`). Sync handlers run on a worker thread.
 
 **Section sources**
-- [B3Networks Qoder Integration Architecture.html:1-200](file://B3Networks%20Qoder%20Integration%20Architecture.html#L1-L200)
+- [AgentDuet SDK 1.1.0b13 README — Quick Start, Common Call Flows, API Reference](https://pypi.org/project/agentduet/1.1.0b13/)
 
-## Performance Considerations
-- Concurrency: Use worker pools for handler execution; bound queue sizes to prevent overload.
-- Caching: Cache provider capabilities, templates, and phone number metadata.
-- Backpressure: Apply rate limiting at adapters and routers to respect provider quotas.
-- Observability: Instrument key metrics (latency, throughput, error rates) and set alerts.
+## Audio Configuration and Interruption
 
-[No sources needed since this section provides general guidance]
+`CallAudioConfig` is passed as `call_audio=` to `SessionManagerConfig.create()`:
 
-## Troubleshooting Guide
-Common issues and resolutions:
-- Webhook signature verification failures: Verify secrets and timestamps; ensure clock sync.
-- Template rendering errors: Validate variable presence and locales; check template versions.
-- Delivery failures: Inspect delivery reports; adjust retry policies and content formatting.
-- Call setup failures: Check media connectivity, firewall rules, and provider account status.
+| Field | Default | Notes |
+|---|---|---|
+| `sample_rate` | 16000 (when `call_audio=` omitted) | One of 8000 / 16000 / 24000 (`SampleRate`). Required when constructing `CallAudioConfig` yourself. `VoiceAgent.from_env()` defaults to 24000 |
+| `buffer_size` | 1 MB | Outgoing ring buffer, power of two |
+| `inbound_queue_maxsize` | 1000 | Per-track inbound chunk queue; oldest dropped when full; 0 = unbounded |
 
-Debugging tips:
-- Correlate events using conversation IDs and provider message IDs.
-- Log sanitized payloads and trace spans across adapters and handlers.
-- Use canary numbers and sandbox environments for safe testing.
+Audio is isolated per party: `call.caller.audio_stream()` and `call.callee.audio_stream()` each carry only that party. Sending is pull-based flow control: `send_audio()` fills the ring buffer and the server pulls as it plays. On a barge-in interruption signal, `await call.clear_send_audio_buffer()` drops queued audio immediately so the agent stops talking. `send_audio()` raises `BufferFullError` when the buffer is full (throttle the producer) and `CallClosedError` after hangup (treat as the stop signal).
+
+For the Qoder Realtime bridge: Qoder Realtime expects PCM16 **16 kHz** input and emits PCM16 **24 kHz** output, so configure the SDK call leg accordingly and resample in the Backend Server where the rates differ (see [Voice Conversations](../Message%20Processing%20%26%20Communication/Voice%20Conversations.md)).
 
 **Section sources**
-- [B3Networks Qoder Integration Architecture.html:1-200](file://B3Networks%20Qoder%20Integration%20Architecture.html#L1-L200)
+- [AgentDuet SDK 1.1.0b13 README — Audio Configuration, Audio Buffering and Interruption](https://pypi.org/project/agentduet/1.1.0b13/)
+- [B3Networks Qoder Integration Architecture.html — Voice Conversations](file://B3Networks%20Qoder%20Integration%20Architecture.html)
 
-## Conclusion
-By adopting the layered architecture and following the channel-specific configurations, error handling patterns, and operational best practices outlined here, you can build a robust AgentDuet SDK integration that reliably handles WhatsApp, SMS, and Voice communications. Focus on normalization, idempotency, observability, and compliance to ensure consistent performance and maintainability.
+## VoiceAgent and Model Adapters
 
-[No sources needed since this section summarizes without analyzing specific files]
+`VoiceAgent` is a model-agnostic runner for the Task Delegation voice pattern: it answers calls, opens a model session per call, streams audio both ways, handles barge-in, dispatches tool calls and cleans up on hangup.
 
-## Appendices
+```python
+from agentduet import VoiceAgent
+from agentduet_adapters.gemini import GeminiLive
 
-### Testing Approaches
-- Unit tests: Validate handler logic, payload transformations, and error mappings.
-- Integration tests: Mock provider responses and assert end-to-end flows.
-- Contract tests: Verify webhook schemas and adapter interfaces.
-- Chaos tests: Simulate provider outages and network partitions to validate resilience.
+VoiceAgent.from_env().run(
+    GeminiLive(instruction="You are a warm phone concierge. Keep replies short.")
+)
+```
 
-[No sources needed since this section provides general guidance]
+| Method | Description |
+|---|---|
+| `VoiceAgent(config, *, tools=None, on_transcript=None, on_usage=None, inbound=InboundCallMode.ALL)` | Direct construction |
+| `VoiceAgent.from_env(*, sample_rate=24000, ...)` | From `AGENTDUET_API_KEY` / `AGENTDUET_CONNECTOR_UUID` / `AGENTDUET_BASE_URL` |
+| `run(model)` / `await serve(model)` | Serve inbound calls until interrupted |
+| `call_out(dest, model, *, subscriber, ...)` / `await dial(...)` | One-shot outbound call on its own client |
+| `await place_call(dest, model, *, subscriber, ...)` | Outbound call sharing the running `serve()` client |
 
-### Platform-Specific Considerations
-- iOS/Android: Respect OS restrictions on background tasks and media permissions.
-- Web: Handle CORS, secure headers, and browser media constraints.
-- Server: Harden secrets management, enforce TLS, and isolate worker processes.
+Caution: `inbound=` rewrites the connector's trigger conditions absolutely on startup (message toggles reset to defaults); pass `inbound=None` to leave the server-side configuration untouched.
 
-[No sources needed since this section provides general guidance]
+Custom models implement two protocols (no base class): `VoiceModel.open()` → `ModelSession` with `push_audio(pcm)`, `events()` (yields `AudioOut` / `Interrupted` / `ToolCall` / `TranscriptDelta` / `Usage`), `send_tool_result(call_id, result)` and `close()`. This is the seam where a B3-chosen realtime voice model delegates lookup/transaction tasks to Qoder Cloud Agents through the `tools=` handler.
+
+**Section sources**
+- [AgentDuet SDK 1.1.0b13 README — VoiceAgent, The adapter seam](https://pypi.org/project/agentduet/1.1.0b13/)
+
+## Trigger Conditions and Call Fallback
+
+By default the server delivers inbound calls (`InboundCallMode.ALL`) and inbound messages. `TriggerConditionsBuilder` changes routing; the built config **fully replaces** the server-side configuration and persists across reconnects — send it once, and set every flow you want:
+
+```python
+from agentduet import InboundCallMode, TriggerConditionsBuilder, CallFallback
+
+trigger_config = (
+    TriggerConditionsBuilder()
+    .inbound_call(InboundCallMode.ALL)     # ALL | MISSED_ONLY | NO
+    .outbound_call(False)                  # notify subscriber calls placed outside the SDK
+    .inbound_message(True)                 # inbound WhatsApp messages
+    .call_fallback(CallFallback.CONNECT_TO_DESTINATION)  # or DROP
+    .build()
+)
+await sm.setup_trigger_conditions(trigger_config)
+```
+
+`call_fallback` governs calls nobody claims (offline connector, expired 10-second claim window, session cap): `CONNECT_TO_DESTINATION` connects without the agent, `DROP` hangs up (optionally after a `drop_message()` of 1–500 characters spoken in a fixed English voice). `fallback_recording(True)` records fallback-connected calls; retrieve them via `@sm.on_call_recording` + `sm.download_recording()` (Ogg Opus stereo) — acknowledging deletes them server-side; unacknowledged recordings expire after 30 days.
+
+Trigger conditions route notifications only; `make_call()`/`dial()` work regardless.
+
+**Section sources**
+- [AgentDuet SDK 1.1.0b13 README — Trigger Conditions](https://pypi.org/project/agentduet/1.1.0b13/)
+
+## Error Handling
+
+Operational failures (server `success=false`, timeouts) come back as `CommandResult` / `SendMessageResult` — **not exceptions**. Exceptions signal connection loss, programmer errors, and auth/session problems. Catch `AgentDuetError` for any SDK error:
+
+| Exception | Meaning |
+|---|---|
+| `TransportError` | Session-manager link failed/lost (a lost *voice* link surfaces as `CallClosedError` instead) |
+| `RequestTimeoutError` | Server did not answer in time; **deliberately not a subclass of `TransportError`** |
+| `AuthenticationError` / `TokenProviderError` | Auth failures; provider raised or returned a blank/non-string token |
+| `CallClosedError` | Call over or media link lost mid-operation — the stop signal |
+| `CallStateError` | Operation in an incompatible call state (e.g. `dial()` on an inbound call) |
+| `CallInProgressError` | `make_call` to a destination with a live call on this session |
+| `CallNotFoundError` | No pending call for the id (expired claim window or already taken) |
+| `SessionAlreadyExistsError` / `SessionNotFoundError` / `SubscriberMismatchError` / `ParticipantsFullError` | Session problems (`SessionError` subclasses) |
+| `ChannelNotConfiguredError` | Channel (e.g. WhatsApp) not configured on the server |
+| `QuotaExceededError` / `OutboundOverflowError` / `ForbiddenError` / `InvalidRequestError` | Request-level rejections |
+| `BufferFullError` | Outgoing audio ring buffer full |
+| `MessageError` | Unsupported message type passed to `send_message()` |
+
+In-scope `MessageErrorCode` values on a falsy `SendMessageResult`:
+
+| Code | Meaning / action |
+|---|---|
+| `QUOTA_EXCEEDED` | Connector session cap full; back off |
+| `SESSION_BUSY` / `SESSION_NOT_FOUND` / `SESSION_CLOSED` / `SESSION_ALREADY_EXISTS` | Session state problems |
+| `SUBSCRIBER_MISMATCH` / `PARTICIPANTS_FULL` | Session ownership/capacity |
+| `INVALID_REQUEST` | Payload format invalid |
+| `REMOTE_ERROR` | Provider (Meta/WhatsApp) rejected the message |
+| `SEND_IN_PROGRESS` | Same `client_msg_id` still in flight; back off and re-send it |
+| `OUTBOUND_MSG_OVERFLOW` | Server outbound queue full; back off and re-send |
+| `SERVER_DRAINING` | Node shutting down; reconnect and re-send |
+| `UNKNOWN` | Forward-compatible fallback |
+
+(`SESSION_EXPIRED`, `FORBIDDEN`, `AMBIGUOUS_BA` are DDUET-specific and out of scope.)
+
+**Section sources**
+- [AgentDuet SDK 1.1.0b13 README — Error Handling, Message errors](https://pypi.org/project/agentduet/1.1.0b13/)
+
+## Delivery Semantics and Failure Modes
+
+What the SDK handles, and what the Backend Server owns:
+
+- **At-least-once inbound delivery**: notifications can be redelivered after reconnect/reclaim. Dedup messages on `IncomingMessage.id` and calls on `IncomingCallNotification.call_id`.
+- **No ordering guarantee**: connector-wide competing-consumer delivery; correlate by `(subscriber_id, from_address)` yourself.
+- **Session idle eviction**: server sessions have a sliding idle TTL (default 60 s). The next `process_call` / `make_call` / `send_message` transparently re-opens and retries once.
+- **Reconnects**: full-jitter exponential backoff (first retry ≤1 s, capped 8 s); dead link detected within 20 s. Established calls are unaffected (independent voice WebSocket); a dropped voice transport fires `on_hangup` and raises `CallClosedError` on in-flight commands.
+- **Backpressure**: bounded inbound queues drop the oldest chunk when full; `send_audio()` raises `BufferFullError` when the outbound buffer is full.
+- **Shutdown**: leaving `async with` (or a signal in `run_forever()`) cancels running handler tasks — put `await call.close()` in `try`/`finally`.
+- **Concurrency**: each incoming call runs in its own asyncio task; handlers are ordinary `async`/`await` code.
+- **Logging**: standard `logging` under the `agentduet` hierarchy with a `NullHandler`; the app configures levels. Secrets are never logged.
+
+**Section sources**
+- [AgentDuet SDK 1.1.0b13 README — Failure Modes and Delivery Semantics, Logging](https://pypi.org/project/agentduet/1.1.0b13/)
+
+## Integration with Qoder Cloud Agents
+
+In the target architecture the AgentDuet SDK Adapter inside the Backend Server uses this SDK as follows:
+
+- **WhatsApp text (Direct Conversation)**: `@sm.on_incoming_message` → Identity/Session Mapper resolves `identity_id`/`sess_…` → Forward Client posts `user.message` → `agent.message` from the SSE stream → `session.send_message(SendWAMessage(...), conversation=msg.conversation)`.
+- **Voice (Realtime Conversation, Beta)**: `@sm.on_incoming_call` → `process_call` + `answer()` → relay `call.caller.audio_stream()` into Qoder Realtime `audio.append` (PCM16 16 kHz) and Realtime `audio.delta` (PCM16 24 kHz) back into `call.send_audio()`; on `playback.interrupt` call `clear_send_audio_buffer()`.
+- **Voice (Task Delegation)**: a `VoiceAgent` custom model handles the call; its `tools=` handler forwards lookup/transaction tasks to a Qoder Forward Session and speaks the result.
+- **Agent-Initiated Outreach (Custom Tool)**: a `type: custom` tool declared in the Template pauses the Qoder Session at `requires_action`; the Backend Server opens an AgentDuet session and sends the WhatsApp message, then posts `user.custom_tool_result`.
+
+Note the two distinct "session" concepts: the AgentDuet `Session` (ephemeral telecom handle, `session_id` chosen by the Backend Server) and the Qoder Forward Session (`sess_…`, one conversation). The Identity/Session Mapper owns the mapping between them.
+
+**Section sources**
+- [B3Networks Qoder Integration Architecture.html — Solution Overview, Channel Patterns, Message Flow, Voice Conversations](file://B3Networks%20Qoder%20Integration%20Architecture.html)

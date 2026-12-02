@@ -17,38 +17,50 @@
 9. [Conclusion](#conclusion)
 
 ## Introduction
-This document describes the architectural design of the B3Networks Qoder Integration system, which bridges telecom communications with Qoder Cloud Agents (AI runtime). The integration layer provides a secure, scalable, and configurable backend that translates telecom events into AI agent tasks and streams results back to callers via Server-Sent Events (SSE). It emphasizes clear separation between the Backend Server (integration layer) and Qoder Cloud Agents (AI runtime), while supporting token-based authentication, template-driven configuration, and event-driven communication.
+This document describes the architectural design of the B3Networks Qoder Integration system, which bridges telecom communications with Qoder Cloud Agents (AI runtime) in Forward Mode. The Backend Server (integration layer) receives WhatsApp messages and Telco voice calls through the `agentduet==1.1.0b13` Python SDK, forwards user turns to Qoder Cloud Agents Sessions, consumes SSE event streams, executes custom tools against B3 business systems, and delivers replies back to the originating channel. Voice calls additionally relay audio to the Qoder Realtime API (Beta).
+
+**Channel scope**: WhatsApp (`WA`) and Virtual Number / Telco Voice (`TELCO`) are in scope. DDUET / BaChat is out of scope. There is no SMS channel, no HTTP webhooks, and no SIP/CTI integration in the Backend Server — AgentDuet is the telecom layer and the SDK's persistent connection is the only inbound path.
 
 ## Project Structure
-The repository contains an architecture overview artifact that captures the system’s components, boundaries, and flows. The documentation below synthesizes the high-level design from this artifact and presents it in a structured, code-agnostic format suitable for both technical and non-technical readers.
+The repository contains an architecture overview artifact that captures the system's components, boundaries, and flows. The documentation below synthesizes the high-level design from this artifact and presents it in a structured, code-agnostic format suitable for both technical and non-technical readers.
 
 ```mermaid
 graph TB
-subgraph "Telecom Systems"
-TS["Telecom Switches / SIP Trunks"]
-CTI["CTI / Event Bus"]
+subgraph "Channels"
+WA["WhatsApp (WA)"]
+TELCO["Virtual Number / Telco Voice (TELCO)"]
+end
+subgraph "AgentDuet (Telecom Layer)"
+AD["Numbers · Messaging · Voice · Sessions"]
 end
 subgraph "Backend Server (Integration Layer)"
-API["API Gateway & SSE Endpoints"]
-Auth["Identity & Session Mapper"]
-FC["Forward Client"]
-TH["Tool Handlers"]
-TM["Token Manager"]
+SDKA["AgentDuet SDK Adapter<br/>SessionManager · text replies · audio relay"]
+MAP["Identity & Session Mapper"]
+FC["Forward Client<br/>Sessions · SSE · retry backoff"]
+TH["Tool Handlers<br/>Business APIs · session actions"]
+TM["Token Manager<br/>Administrator SAT · Identity SAT"]
 ADM["Admin Module"]
 end
 subgraph "Qoder Cloud Agents (AI Runtime)"
-AG["AgentDuet SDK Adapter"]
-CA["Qoder Cloud Agents"]
+FW["Forward API<br/>api.qoder.com"]
+RT["Realtime API (Beta)<br/>WSS PCM16"]
+AL["Agent Loop · Sandbox · Model Catalog"]
 end
-TS --> API
-CTI --> API
-API --> Auth
-API --> TH
+WA --> AD
+TELCO --> AD
+AD --> SDKA
+SDKA --> MAP
+MAP --> FC
+FC --> FW
+FW --> AL
+AL --> |agent.custom_tool_use| FC
+FC --> TH
 TH --> FC
-FC --> AG
-AG --> CA
+FC --> SDKA
+SDKA --> AD
+SDKA -. audio relay .-> RT
+TM --> FW
 ADM --> TM
-ADM --> API
 ```
 
 **Diagram sources**
@@ -58,52 +70,52 @@ ADM --> API
 - [B3Networks Qoder Integration Architecture.html:1-200](file://B3Networks%20Qoder%20Integration%20Architecture.html#L1-L200)
 
 ## Core Components
-- AgentDuet SDK Adapter: Translates internal tool calls and session context into Qoder Cloud Agents’ SDK protocol and manages lifecycle interactions with the AI runtime.
-- Identity & Session Mapper: Maps telecom identities (e.g., caller ID, trunk, tenant) to agent sessions and maintains per-session state and routing metadata.
-- Forward Client: A resilient client responsible for forwarding requests to the AgentDuet SDK Adapter, handling retries, timeouts, and result aggregation.
-- Tool Handlers: Domain-specific handlers that implement telecom operations (e.g., call control, diagnostics, provisioning) as tools exposed to agents.
-- Token Manager: Issues, validates, rotates, and scopes tokens used for authenticating and authorizing access to Qoder Cloud Agents and internal services.
-- Admin Module: Provides configuration management, monitoring, and operational controls for the integration layer, including templates and policy definitions.
+- AgentDuet SDK Adapter: The Backend Server's telecom integration layer. Holds one persistent `SessionManager` connection (`async with SessionManager(config)`); receives `IncomingMessage` via `@sm.on_incoming_message` and `IncomingCallNotification` via `@sm.on_incoming_call`; sends WhatsApp replies with `session.send_message(SendWAMessage(...))`; relays call audio between AgentDuet and the Qoder Realtime API.
+- Identity & Session Mapper: Maps external user identifiers (`subscriber_id`, channel addresses) to Qoder `identity_id`, and conversations to Forward `session_id`, maintaining per-user isolation and multi-turn context.
+- Forward Client: Creates and owns Qoder Forward Sessions, submits `user.message` / `user.custom_tool_result` events, consumes SSE streams with `Last-Event-ID` recovery, and implements bounded idempotent retries (1→2→4 s, max 3, same `Idempotency-Key`).
+- Tool Handlers: Execute custom tools (`type: custom`) against B3 internal APIs (orders, CRM) or AgentDuet session actions; results are posted back as `user.custom_tool_result` keyed by the tool-call event ID.
+- Token Manager: Reads the SA Key from a secrets store, exchanges it for an Administrator SAT (`POST /api/v1/serviceToken/exchange`) and per-Identity SATs (`POST /identities/{id}/service_account_tokens`); caches tokens in process memory and renews before expiry (≤12 h).
+- Admin Module: Administrative operations against Qoder (templates, identities, usage reconciliation) using the Administrator SAT.
 
 Key responsibilities and relationships are illustrated in the class diagram below.
 
 ```mermaid
 classDiagram
 class AgentDuetSDKAdapter {
-+callAgent(request) Response
-+streamEvents(sessionId) Stream
-+healthCheck() Status
++handle_incoming_message(msg)
++handle_incoming_call(noti)
++deliver_text_reply(session, msg)
++relay_call_audio(call, realtime)
 }
 class IdentitySessionMapper {
-+mapToSession(identity) Session
-+getSessionContext(sessionId) Context
-+updateState(sessionId, state) void
++map_user_to_identity(external_id) identity_id
++map_conversation_to_session(conversation) session_id
 }
 class ForwardClient {
-+forward(request) Result
-+retryOnError(result) bool
-+timeoutHandler(timeoutMs) void
++create_session(template_id, identity_id)
++submit_event(session_id, event)
++consume_sse_stream(session_id)
++retry_backoff(request)
 }
 class ToolHandlers {
-+handleCallControl(params) Result
-+handleDiagnostics(params) Result
-+handleProvisioning(params) Result
++execute_business_api(tool_call)
++execute_agentduet_session_action(tool_call)
 }
 class TokenManager {
-+issueToken(scope) Token
-+validateToken(token) bool
-+rotateTokens() void
++get_administrator_sat() Token
++get_identity_sat(identity_id) Token
 }
 class AdminModule {
-+configureTemplates(config) void
-+monitorHealth() Metrics
-+managePolicies(policies) void
++manage_templates()
++manage_identities()
++reconcile_usage()
 }
-AgentDuetSDKAdapter --> ForwardClient : "uses"
-ToolHandlers --> AgentDuetSDKAdapter : "invokes"
-IdentitySessionMapper --> ToolHandlers : "provides context"
-AdminModule --> TokenManager : "manages"
-AdminModule --> AgentDuetSDKAdapter : "configures"
+AgentDuetSDKAdapter --> IdentitySessionMapper : "resolves identity/session"
+AgentDuetSDKAdapter --> ForwardClient : "user turns and replies"
+ForwardClient --> ToolHandlers : "agent.custom_tool_use"
+ToolHandlers --> ForwardClient : "user.custom_tool_result"
+ForwardClient --> TokenManager : "Identity SAT"
+AdminModule --> TokenManager : "Administrator SAT"
 ```
 
 **Diagram sources**
@@ -114,37 +126,39 @@ AdminModule --> AgentDuetSDKAdapter : "configures"
 
 ## Architecture Overview
 The system follows these architectural patterns:
-- Service-Oriented Architecture: Each component is a discrete service with well-defined interfaces (API endpoints, SDK adapters, tool handlers).
-- Event-Driven Communication via SSE: Real-time updates from AI agents are streamed to clients through SSE endpoints.
-- Token-Based Authentication: All inter-service and external calls are secured using scoped tokens managed by the Token Manager.
-- Template-Based Configuration: Operational behavior is driven by templates managed via the Admin Module.
+- Forward Mode separation: the Backend Server owns Sessions and Events; Qoder hosts the Agent Loop, managed sandbox, and model catalog.
+- Event-driven communication via SSE: agent replies and tool calls stream from Qoder to the Forward Client; inbound telecom events arrive over the SDK's persistent connection, not webhooks.
+- Token-based authentication: SA Key → Administrator SAT (admin APIs) and Identity SAT (per-user session requests), both short-lived and cached.
+- Template-based configuration: a shared Template plus per-Identity Config compile into each Session's effective configuration.
 
 System boundaries:
-- External boundary: Telecom systems and clients connect to the Backend Server.
-- Internal boundary: Backend Server orchestrates identity mapping, tool execution, and forwarding to the AgentDuet SDK Adapter.
-- AI boundary: Qoder Cloud Agents execute AI workloads; the adapter abstracts SDK specifics.
+- Telecom boundary: channels connect to AgentDuet; AgentDuet delivers to the Backend Server exclusively through the `agentduet` SDK.
+- Internal boundary: the Backend Server orchestrates identity mapping, event submission, tool execution, and reply delivery.
+- AI boundary: Qoder Cloud Agents execute AI workloads; custom tool execution stays in the Backend Server, MCP tools run in Qoder with Vault credentials.
 
 ```mermaid
 sequenceDiagram
-participant Client as "Client App"
-participant API as "API Gateway & SSE"
-participant Auth as "Identity & Session Mapper"
-participant TH as "Tool Handlers"
+participant CH as "Channel (WA / TELCO)"
+participant AD as "AgentDuet"
+participant SDKA as "AgentDuet SDK Adapter"
+participant MAP as "Identity & Session Mapper"
 participant FC as "Forward Client"
-participant AD as "AgentDuet SDK Adapter"
 participant CA as "Qoder Cloud Agents"
-Client->>API : "POST /api/call-control"
-API->>Auth : "Map identity to session"
-Auth-->>API : "Session context"
-API->>TH : "Dispatch tool handler"
-TH->>FC : "Forward request"
-FC->>AD : "Invoke SDK call"
-AD->>CA : "Execute AI task"
-CA-->>AD : "Stream events"
-AD-->>FC : "Aggregated results"
-FC-->>TH : "Result"
-TH-->>API : "Final response"
-API-->>Client : "SSE stream of updates"
+participant TH as "Tool Handlers"
+CH->>AD : "Inbound message or call"
+AD->>SDKA : "IncomingMessage / IncomingCallNotification"
+SDKA->>MAP : "Resolve identity_id, session_id"
+MAP-->>SDKA : "identity_id · session_id"
+SDKA->>FC : "Prepare user.message"
+FC->>CA : "POST user.message (Identity SAT)"
+CA-->>FC : "SSE: agent.custom_tool_use"
+FC->>TH : "Execute custom tool"
+TH-->>FC : "Tool result"
+FC->>CA : "POST user.custom_tool_result"
+CA-->>FC : "SSE: agent.message"
+FC-->>SDKA : "Reply payload"
+SDKA->>AD : "send_message(SendWAMessage(...))"
+AD->>CH : "Delivered reply"
 ```
 
 **Diagram sources**
@@ -156,21 +170,23 @@ API-->>Client : "SSE stream of updates"
 ## Detailed Component Analysis
 
 ### AgentDuet SDK Adapter
-- Purpose: Encapsulates communication with Qoder Cloud Agents via the AgentDuet SDK, normalizing method calls and streaming responses.
+- Purpose: Encapsulates communication with AgentDuet through the `agentduet==1.1.0b13` SDK and bridges it to the Forward Client and Realtime relay.
 - Key behaviors:
-  - Invokes agent functions with typed payloads.
-  - Streams real-time events back to the integration layer.
-  - Handles connection lifecycle and error propagation.
+  - Connects with `SessionManagerConfig.create(api_key=..., connector_uuid=..., call_audio=CallAudioConfig(...))`; `async with` connects, `run_forever()` runs delivery until shutdown (`start()` alone does not connect).
+  - Claims inbound calls with `session.process_call(noti)` within the 10-second claim window.
+  - Sends replies echoing the inbound `conversation`; checks `SendMessageResult.success` and retries with a stable `client_msg_id`.
+  - Relays audio: `call.caller.audio_stream()` → Realtime `audio.append`; Realtime `audio.delta` → `call.send_audio()`; resamples between the Telco rate (8000/16000/24000 Hz) and Realtime's 16 kHz in / 24 kHz out.
 
 ```mermaid
 flowchart TD
-Start(["SDK Call Entry"]) --> Prepare["Prepare SDK Request<br/>Attach session & tokens"]
-Prepare --> Invoke["Invoke Agent Function"]
-Invoke --> Stream{"Streaming Events?"}
-Stream --> |Yes| Forward["Forward Events to Forward Client"]
-Stream --> |No| Aggregate["Aggregate Single Response"]
-Forward --> Return["Return Stream Handle"]
-Aggregate --> Return
+Start(["Inbound notification"]) --> Kind{"Message or call?"}
+Kind --> |IncomingMessage| Open["open_session(session_id, subscriber_id)"]
+Open --> Resolve["Resolve identity/session via Mapper"]
+Resolve --> Submit["Forward Client: user.message"]
+Kind --> |IncomingCallNotification| Claim["process_call(noti) within 10 s"]
+Claim --> Realtime["Create Realtime conversation, relay audio"]
+Submit --> Reply["agent.message → SendWAMessage reply"]
+Realtime --> Hangup["CallClosedError / on_hangup → cleanup"]
 ```
 
 **Diagram sources**
@@ -180,21 +196,23 @@ Aggregate --> Return
 - [B3Networks Qoder Integration Architecture.html:1-200](file://B3Networks%20Qoder%20Integration%20Architecture.html#L1-L200)
 
 ### Identity & Session Mapper
-- Purpose: Resolves telecom identities to agent sessions and maintains contextual state required for consistent AI interactions.
+- Purpose: Resolves external user identifiers to Qoder Identities and conversations to Forward Sessions, preserving multi-turn context and per-user isolation.
 - Key behaviors:
-  - Maps caller/trunk/tenant to a unique session identifier.
-  - Persists and retrieves session context.
-  - Updates state based on tool outcomes and agent feedback.
+  - Maps `external_id` (channel-level identifier) to `identity_id`; creates the Identity on first contact (duplicate `external_id` returns 409 conflict).
+  - Maps each conversation to a `session_id`; a silence window triggers a new Session while the Memory Store preserves cross-session context.
+  - Identities isolate state, files, memory, drive, and usage aggregation per end user.
 
 ```mermaid
 flowchart TD
-Enter(["Identity Received"]) --> Resolve["Resolve Identity to Session"]
-Resolve --> Exists{"Session Exists?"}
-Exists --> |Yes| Load["Load Session Context"]
-Exists --> |No| Create["Create New Session"]
-Load --> Update["Update State if Needed"]
-Create --> Update
-Update --> Exit(["Return Session Context"])
+Enter(["Identity Received"]) --> Resolve["Resolve external_id → identity_id"]
+Resolve --> Exists{"Identity exists?"}
+Exists --> |Yes| Conv["Resolve conversation → session_id"]
+Exists --> |No| Create["Create Identity, then Session"]
+Conv --> Active{"Session active?"}
+Active --> |Yes| Return(["Return identity_id, session_id"])
+Active --> |No| New["Create new Session (Template + Identity Config)"]
+Create --> Return
+New --> Return
 ```
 
 **Diagram sources**
@@ -204,24 +222,24 @@ Update --> Exit(["Return Session Context"])
 - [B3Networks Qoder Integration Architecture.html:1-200](file://B3Networks%20Qoder%20Integration%20Architecture.html#L1-L200)
 
 ### Forward Client
-- Purpose: Provides robust forwarding to the AgentDuet SDK Adapter with retry, timeout, and circuit-breaking capabilities.
+- Purpose: Owns the Qoder Forward Session lifecycle and event exchange with bounded, idempotent resilience.
 - Key behaviors:
-  - Serializes requests and deserializes responses.
-  - Implements retry policies and exponential backoff.
-  - Enforces timeouts and propagates errors upstream.
+  - Submits `user.message` and `user.custom_tool_result` with an Identity SAT; a new message during a processing turn returns 409 until the turn finishes.
+  - Retries `429`/`5xx` with 1→2→4 s backoff, max 3 attempts, reusing the same `Idempotency-Key`.
+  - Recovers SSE streams with `Last-Event-ID` and the paginated events list; processes each event exactly once by event ID.
+  - Routes on `stop_reason.type`: `end_turn` → deliver reply; `requires_action` → execute pending custom tools.
 
 ```mermaid
 flowchart TD
-Start(["Forward Request"]) --> CheckTimeout["Check Timeout"]
-CheckTimeout --> Timeout{"Timed Out?"}
-Timeout --> |Yes| Fail["Fail Fast with Timeout Error"]
-Timeout --> |No| Send["Send to AgentDuet SDK Adapter"]
+Start(["Forward Request"]) --> Send["Send to Forward API (Identity SAT)"]
 Send --> Resp{"Response OK?"}
-Resp --> |No| Retry["Retry with Backoff"]
-Retry --> MaxRetries{"Max Retries Exceeded?"}
-MaxRetries --> |Yes| Fail
+Resp --> |429 / 5xx| Retry["Retry 1→2→4 s, same Idempotency-Key"]
+Retry --> MaxRetries{"3 retries exceeded?"}
+MaxRetries --> |Yes| Fail["Surface error, log for audit"]
 MaxRetries --> |No| Send
-Resp --> |Yes| Return["Return Result"]
+Resp --> |409 processing| Wait["Wait for turn to finish"]
+Wait --> Send
+Resp --> |Yes| Return["Consume SSE / return result"]
 ```
 
 **Diagram sources**
@@ -231,20 +249,21 @@ Resp --> |Yes| Return["Return Result"]
 - [B3Networks Qoder Integration Architecture.html:1-200](file://B3Networks%20Qoder%20Integration%20Architecture.html#L1-L200)
 
 ### Tool Handlers
-- Purpose: Implement domain-specific telecom operations as tools callable by AI agents.
+- Purpose: Execute custom tools declared in the Template (`type: custom`) inside the Backend Server, giving exactly-once business action semantics.
 - Key behaviors:
-  - Validate inputs and enforce policies.
-  - Interact with telecom systems or internal services.
-  - Emit telemetry and audit logs.
+  - Triggered by `agent.custom_tool_use` events while the session is `idle · requires_action`.
+  - Call B3 internal APIs (orders, CRM) or AgentDuet session actions; validate inputs and enforce policies.
+  - Post `user.custom_tool_result` keyed by the tool-call event ID to resume the session; emit telemetry and audit logs.
 
 ```mermaid
 flowchart TD
-In(["Tool Invocation"]) --> Validate["Validate Parameters"]
+In(["agent.custom_tool_use"]) --> Validate["Validate Parameters"]
 Validate --> Policy{"Policy Allowed?"}
-Policy --> |No| Deny["Deny Request"]
-Policy --> |Yes| Execute["Execute Telecom Operation"]
-Execute --> Log["Log Telemetry & Audit"]
-Log --> Out(["Return Result"])
+Policy --> |No| Deny["Return denial result"]
+Policy --> |Yes| Execute["Execute business API / session action"]
+Execute --> Post["POST user.custom_tool_result"]
+Post --> Log["Log Telemetry & Audit"]
+Log --> Out(["Session resumes"])
 ```
 
 **Diagram sources**
@@ -254,22 +273,24 @@ Log --> Out(["Return Result"])
 - [B3Networks Qoder Integration Architecture.html:1-200](file://B3Networks%20Qoder%20Integration%20Architecture.html#L1-L200)
 
 ### Token Manager
-- Purpose: Manages lifecycle and scoping of tokens for secure access to Qoder Cloud Agents and internal services.
+- Purpose: Manages the SA Key → SAT token chain for secure access to Qoder Cloud Agents.
 - Key behaviors:
-  - Issue short-lived, scoped tokens.
-  - Validate tokens at each hop.
-  - Rotate secrets and manage expiration.
+  - Reads the SA Key from B3Networks' secrets store; exchanges it at `POST /api/v1/serviceToken/exchange` for an Administrator SAT (scope `qca.access forward.access`, TTL ≤12 h).
+  - Issues per-Identity SATs at `POST /identities/{id}/service_account_tokens`; caches per Identity and renews before expiry; revocable via `auth_token_id`.
+  - Rotation/revocation of the SA Key happens in the Qoder console.
 
 ```mermaid
 flowchart TD
-Req(["Token Request"]) --> Scope["Determine Scope & TTL"]
-Scope --> Issue["Issue Token"]
-Issue --> Store["Store Metadata"]
-Store --> Use["Use Token in Requests"]
-Use --> Validate["Validate on Access"]
-Validate --> Expired{"Expired?"}
-Expired --> |Yes| Rotate["Rotate & Re-issue"]
+Req(["Token Request"]) --> Kind{"Admin or Identity?"}
+Kind --> |Admin| Exchange["SA Key → serviceToken/exchange"]
+Kind --> |Identity| Issue["POST identities/{id}/service_account_tokens"]
+Exchange --> Cache["Cache in process memory"]
+Issue --> Cache
+Cache --> Use["Use in Forward API requests"]
+Use --> Expired{"Near expiry?"}
+Expired --> |Yes| Renew["Renew before expiry"]
 Expired --> |No| Continue["Continue Access"]
+Renew --> Cache
 ```
 
 **Diagram sources**
@@ -279,21 +300,21 @@ Expired --> |No| Continue["Continue Access"]
 - [B3Networks Qoder Integration Architecture.html:1-200](file://B3Networks%20Qoder%20Integration%20Architecture.html#L1-L200)
 
 ### Admin Module
-- Purpose: Provides operational controls for configuration, monitoring, and policy management.
+- Purpose: Administrative operations against Qoder Cloud Agents using the Administrator SAT.
 - Key behaviors:
-  - Manage template-based configurations.
-  - Monitor health and performance metrics.
-  - Apply and version policies across environments.
+  - Manage Templates (model, system prompt, up to 128 tools, up to 20 MCP servers) and Identities (disable/enable, clear, delete).
+  - Reconcile usage via hourly Identity/Template aggregates (`GET /usage/identities|templates`, Beijing-time hours, ≤744 h window) against the B3-side ledger.
+  - Monitor session health and operational metrics.
 
 ```mermaid
 flowchart TD
 AdminStart(["Admin Action"]) --> Type{"Action Type"}
-Type --> |Configure| Templates["Manage Templates"]
-Type --> |Monitor| Health["Collect Health & Metrics"]
-Type --> |Policy| Policies["Apply Policies"]
-Templates --> Persist["Persist Config"]
-Health --> Report["Report Dashboard"]
-Policies --> Enforce["Enforce Across Services"]
+Type --> |Configure| Templates["Manage Templates / Identity Configs"]
+Type --> |Lifecycle| Identities["Manage Identities"]
+Type --> |Audit| Usage["Usage reconciliation ladder"]
+Templates --> Persist["Persist via Forward admin APIs"]
+Identities --> Persist
+Usage --> Report["Compare with B3 ledger"]
 ```
 
 **Diagram sources**
@@ -304,21 +325,22 @@ Policies --> Enforce["Enforce Across Services"]
 
 ## Dependency Analysis
 The integration layer depends on:
-- Telecom systems for inbound events and call control.
-- Qoder Cloud Agents for AI execution via the AgentDuet SDK Adapter.
-- Token Manager for secure authorization across all hops.
-- Admin Module for configuration and operational oversight.
+- AgentDuet (via the `agentduet==1.1.0b13` SDK) for inbound WhatsApp/Telco events, outbound messaging, and call audio.
+- Qoder Cloud Agents for AI execution via the Forward API (HTTPS + SSE) and Realtime API (WSS).
+- Token Manager for secure authorization on every Qoder hop.
+- Admin Module for configuration and usage oversight.
 
 ```mermaid
 graph LR
-Telecom["Telecom Systems"] --> API["API Gateway & SSE"]
-API --> Auth["Identity & Session Mapper"]
-API --> TH["Tool Handlers"]
-TH --> FC["Forward Client"]
-FC --> AD["AgentDuet SDK Adapter"]
-AD --> CA["Qoder Cloud Agents"]
-ADM["Admin Module"] --> TM["Token Manager"]
-ADM --> API
+CH["Channels (WA / TELCO)"] --> AD["AgentDuet"]
+AD --> SDKA["AgentDuet SDK Adapter"]
+SDKA --> MAP["Identity & Session Mapper"]
+MAP --> FC["Forward Client"]
+FC --> CA["Qoder Cloud Agents"]
+FC --> TH["Tool Handlers"]
+SDKA -. audio .-> RT["Realtime API"]
+TM["Token Manager"] --> FC
+ADM["Admin Module"] --> TM
 ```
 
 **Diagram sources**
@@ -328,26 +350,28 @@ ADM --> API
 - [B3Networks Qoder Integration Architecture.html:1-200](file://B3Networks%20Qoder%20Integration%20Architecture.html#L1-L200)
 
 ## Performance Considerations
-- Concurrency: Scale API Gateway and SSE endpoints horizontally to handle high-throughput telecom traffic.
-- Streaming: Prefer SSE for low-latency updates from AI agents; buffer selectively to avoid overwhelming clients.
-- Caching: Cache frequently accessed session contexts and template configurations to reduce latency.
-- Timeouts & Backpressure: Configure strict timeouts and backpressure mechanisms in Forward Client to protect downstream AI runtime.
-- Observability: Instrument all components with metrics, tracing, and structured logging for proactive performance tuning.
+- Concurrency: the SDK delivers connector-wide competing-consumer notifications concurrently; scale handler processing while deduplicating on `IncomingMessage.id` / `call_id`.
+- Claim latency: claim inbound calls within 10 seconds; do slow work after `process_call`.
+- Streaming: consume SSE with cursor-based recovery; apply backpressure on audio relay (`BufferFullError` on `send_audio()`).
+- Caching: cache SATs in process memory and session mappings to reduce per-turn latency.
+- Timeouts & retries: bounded idempotent retries (1→2→4 s, max 3) protect the Forward API; the SDK link auto-reconnects with 1–8 s full-jitter backoff.
+- Observability: instrument all components with metrics, tracing, and structured logging; use the event/audit model as the error record.
 
 [No sources needed since this section provides general guidance]
 
 ## Troubleshooting Guide
 Common issues and resolutions:
-- Authentication failures: Verify token scope, expiration, and rotation policies; ensure Token Manager is healthy.
-- SSE disconnections: Check network stability and server-side SSE endpoint health; implement client-side reconnect logic.
-- Agent invocation errors: Inspect Forward Client retry logs and timeouts; validate AgentDuet SDK Adapter connectivity.
-- Session mismatches: Confirm Identity & Session Mapper mappings and ensure consistent identity resolution across hops.
-- Configuration drift: Use Admin Module to compare deployed templates against desired state and reconcile differences.
+- Authentication failures: verify SAT scope and expiry; check the SA Key in the secrets store; on the AgentDuet leg check `AGENTDUET_API_KEY` / `AGENTDUET_CONNECTOR_UUID` (`AuthenticationError` / `ChannelNotConfiguredError`).
+- SSE disconnections: reconnect with `Last-Event-ID`; recover missing frames via the paginated events list; dedup by event ID.
+- Send failures: inspect `SendMessageResult.error_code` (`REMOTE_ERROR`, `SEND_IN_PROGRESS`, `QUOTA_EXCEEDED`, `SERVER_DRAINING`); retry with the same `client_msg_id` where the code calls for it.
+- Missed calls: a claim after the 10-second window raises `CallNotFoundError`; the connector's `call_fallback` policy applies. Check adapter load and handler latency.
+- Session mismatches: confirm Identity & Session Mapper mappings; a disabled Identity returns 409 `identity_disabled` at the API boundary.
+- Configuration drift: use the Admin Module to compare deployed Templates/Identity Configs against desired state.
 
 **Section sources**
 - [B3Networks Qoder Integration Architecture.html:1-200](file://B3Networks%20Qoder%20Integration%20Architecture.html#L1-L200)
 
 ## Conclusion
-The B3Networks Qoder Integration system provides a robust, scalable bridge between telecom communications and AI-powered agents. By separating concerns across clearly defined components and leveraging established architectural patterns—service orientation, event-driven communication, token-based security, and template-driven configuration—the system ensures reliability, maintainability, and extensibility. The current design supports real-time streaming and operational control, positioning the platform for future enhancements such as multi-region deployments and advanced policy enforcement.
+The B3Networks Qoder Integration system provides a robust, scalable bridge between WhatsApp/Telco communications and AI-powered agents. The Backend Server owns the telecom edge (via the real `agentduet` SDK) and the Qoder Session lifecycle, while Qoder Cloud Agents host the agent loop, sandbox, and models. Clear boundaries, short-lived scoped tokens, idempotent retries, cursor-based stream recovery, and an event-audited error model make the design reliable and observable within its declared scope: WhatsApp and Telco voice only.
 
 [No sources needed since this section summarizes without analyzing specific files]

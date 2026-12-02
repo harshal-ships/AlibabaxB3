@@ -17,100 +17,74 @@
 9. [Conclusion](#conclusion)
 
 ## Introduction
-This document provides a comprehensive guide to the Admin Module, focusing on administrative interfaces and capabilities for template management, identity administration, usage analytics, and system monitoring. It also documents REST API endpoints for administrative operations, dashboard functionality, reporting features, and operational workflows such as bulk operations and audit logging. The content emphasizes role-based access control (RBAC), administrative security, and operational monitoring to ensure safe and efficient administration.
+This document describes the Admin Module of the B3Networks Backend Server: the component that performs administrative operations against Qoder Cloud Agents using the Administrator SAT. Its real responsibilities are Template management, Identity administration (end-user identities, not RBAC accounts), and usage analytics/reconciliation through the Forward admin APIs. There is no SSO/SAML/OIDC, user-group RBAC, or custom dashboard service in this architecture — administrative access is governed by the SA Key → Administrator SAT token chain, and administrative operations are captured in Qoder's organization Audit Log.
 
 ## Project Structure
-The repository currently contains a single architecture document that outlines the integration between B3Networks and Qoder. While no executable code is present, this document synthesizes an Admin Module design grounded in the referenced architecture context.
+The repository currently contains a single architecture document that outlines the integration between B3Networks and Qoder. While no executable code is present, this document synthesizes the Admin Module design grounded in the referenced architecture context and the Qoder Cloud Agents API reference.
 
 ```mermaid
 graph TB
-subgraph "Admin Module"
+subgraph "Admin Module (Backend Server)"
 A["Template Management"]
 B["Identity Administration"]
-C["Usage Analytics"]
-D["System Monitoring"]
-E["Reporting & Dashboards"]
+C["Usage Analytics & Reconciliation"]
 end
-subgraph "Integration Context"
-X["B3Networks"]
-Y["Qoder"]
+subgraph "Qoder Cloud Agents"
+T["Forward Templates API"]
+I["Forward Identities API"]
+U["Forward Usage API"]
+AL["Organization Audit Log"]
 end
-A --> X
-B --> X
-C --> X
-D --> X
-E --> X
-X --- Y
+TM["Token Manager<br/>Administrator SAT"] --> A
+TM --> B
+TM --> C
+A --> T
+B --> I
+C --> U
+T --> AL
+I --> AL
 ```
 
 [No sources needed since this diagram shows conceptual workflow, not actual code structure]
 
 ## Core Components
-This section describes the primary administrative components and their responsibilities:
-
 - Template Management
-  - Create, update, version, and delete templates.
-  - Bulk import/export templates.
-  - Validate templates against schemas and policies.
-  - Audit changes with immutable logs.
+  - Create and update shared assistant baselines (`tmpl_…`): model, system prompt, tools (up to 128), MCP servers (up to 20), Skills, files, default Environment.
+  - A Template plus an Identity Config compiles into each Session's effective configuration.
+  - Changes are audited in the organization Audit Log.
 
 - Identity Administration
-  - Manage users, roles, and permissions.
-  - Provision/deprovision accounts and groups.
-  - Enforce RBAC and least privilege.
-  - Support SSO/SAML/OIDC integration where applicable.
+  - Manage end-user Identities (`idn_…`): create with a unique `external_id` (duplicate returns 409 conflict), disable/enable, clear, delete.
+  - Maintain per-Identity Config overrides (system prompt, model, tools/toolsets, mcp_servers, skills, files, vaults, environment_variables); omitted fields keep current values, `null` restores Template inheritance.
+  - A disabled Identity rejects new session/execution requests with 409 `identity_disabled`; accepted executions run to completion.
 
-- Usage Analytics
-  - Collect and aggregate usage metrics.
-  - Provide dashboards and trend analysis.
-  - Export reports in standard formats.
-  - Anomaly detection and alerting thresholds.
-
-- System Monitoring
-  - Health checks and service status.
-  - Resource utilization and performance metrics.
-  - Error rate tracking and incident correlation.
-  - Alerting and escalation rules.
-
-- Reporting & Dashboards
-  - Predefined and custom report builders.
-  - Scheduled report generation and delivery.
-  - Role-scoped visibility and data masking.
-  - Export options (CSV, JSON, PDF).
+- Usage Analytics & Reconciliation
+  - Query hourly aggregates: `GET /api/v1/forward/usage/templates` and `GET /api/v1/forward/usage/identities` with `start_at`/`end_at` (whole hours, Beijing time, window ≤744 h).
+  - Returned metrics: `active_identities`, `session_count`, `active_seconds`, `credits`.
+  - Run the three-level reconciliation ladder against the B3-side ledger.
 
 **Section sources**
 - [B3Networks Qoder Integration Architecture.html:1-200](file://B3Networks Qoder Integration Architecture.html#L1-L200)
 
 ## Architecture Overview
-The Admin Module integrates with B3Networks and Qoder to provide centralized administrative controls. Administrative clients interact via REST APIs to manage templates, identities, analytics, and monitoring. Data flows through secure channels with RBAC enforcement and audit logging at each step.
+The Admin Module authenticates every request with an Administrator SAT obtained by the Token Manager from the SA Key (`POST /api/v1/serviceToken/exchange`, scope `qca.access forward.access`, TTL ≤12 h). Administrative requests go to the Forward API at `https://api.qoder.com/api/v1/forward`.
 
 ```mermaid
 sequenceDiagram
-participant AdminUI as "Admin UI"
-participant API as "Admin REST API"
-participant Auth as "Auth/RBAC"
-participant TM as "Template Service"
-participant ID as "Identity Service"
-participant UA as "Usage Analytics"
-participant MON as "Monitoring"
-participant B3 as "B3Networks"
-participant Q as "Qoder"
-AdminUI->>API : "POST /api/admin/templates"
-API->>Auth : "Validate token & roles"
-Auth-->>API : "Authorized"
-API->>TM : "Create/Update template"
-TM->>B3 : "Sync template metadata"
-B3-->>TM : "Acknowledgement"
-TM-->>API : "Template created"
-API-->>AdminUI : "201 Created"
-AdminUI->>API : "GET /api/admin/analytics?range=30d"
-API->>UA : "Aggregate usage metrics"
-UA-->>API : "Metrics payload"
-API-->>AdminUI : "200 OK"
-AdminUI->>API : "GET /api/admin/health"
-API->>MON : "Collect health/status"
-MON-->>API : "Health summary"
-API-->>AdminUI : "200 OK"
+participant ADM as "Admin Module"
+participant TM as "Token Manager"
+participant GW as "Forward API Gateway"
+participant Q as "Qoder Cloud Agents"
+ADM->>TM : "Request Administrator SAT"
+TM->>GW : "POST serviceToken/exchange (SA Key)"
+GW-->>TM : "Administrator SAT"
+TM-->>ADM : "Administrator SAT (cached)"
+ADM->>GW : "POST /templates (create/update)"
+GW->>Q : "Persist Template"
+Q-->>ADM : "201 Created (tmpl_…)"
+ADM->>GW : "GET /usage/templates?start_at&end_at"
+GW-->>ADM : "Hourly aggregates (credits, sessions)"
+ADM->>ADM : "Reconcile against B3 ledger"
 ```
 
 **Diagram sources**
@@ -119,36 +93,29 @@ API-->>AdminUI : "200 OK"
 ## Detailed Component Analysis
 
 ### Template Management
-Administrative operations for templates include CRUD actions, validation, versioning, and bulk operations.
+Templates define the shared assistant baseline compiled into every Session.
 
 - Key Operations
-  - Create/Update/Delete templates
-  - Versioning and rollback
-  - Schema validation and policy checks
-  - Bulk import/export
-  - Audit logging for all changes
+  - Create/update Templates via the Forward templates API (Administrator SAT).
+  - Configure model, system prompt, custom tools (`type: custom`), built-in toolset (`agent_toolset_20260401`), `mcp_servers` (`type: http`), tool permission policies (`always_allow`/`always_ask`/`always_deny`).
+  - Respect limits: up to 128 tools and 20 MCP servers per Template.
+  - All changes are captured in the organization Audit Log.
 
 - Example Workflow
-  - Upload a template file
-  - Validate against schema
-  - Apply RBAC checks
-  - Persist and sync with B3Networks
-  - Log the operation
+  - Define the Template payload (model, prompt, tools, MCP servers)
+  - Submit with the Administrator SAT
+  - Verify the returned `tmpl_…` and effective config
+  - New Sessions pick up the change; existing Sessions apply it on the next turn where supported
 
 ```mermaid
 flowchart TD
-Start(["Start Template Import"]) --> Validate["Validate File & Schema"]
-Validate --> Valid{"Valid?"}
-Valid --> |No| Reject["Reject with error details"]
-Valid --> |Yes| RBAC["Check Admin Roles"]
-RBAC --> Allowed{"Allowed?"}
-Allowed --> |No| Deny["Deny request"]
-Allowed --> |Yes| Persist["Persist Template & Version"]
-Persist --> Sync["Sync with B3Networks"]
-Sync --> Audit["Write Audit Log"]
-Audit --> End(["Complete"])
-Reject --> End
-Deny --> End
+Start(["Template change"]) --> Build["Build payload: model, prompt, tools, mcp_servers"]
+Build --> Limits{"Within limits? (128 tools / 20 MCP)"}
+Limits --> |No| Reject["Fix payload"]
+Reject --> Build
+Limits --> |Yes| Submit["POST /templates (Administrator SAT)"]
+Submit --> Audit["Organization Audit Log records change"]
+Audit --> End(["tmpl_… available for Sessions"])
 ```
 
 **Diagram sources**
@@ -158,37 +125,33 @@ Deny --> End
 - [B3Networks Qoder Integration Architecture.html:1-200](file://B3Networks Qoder Integration Architecture.html#L1-L200)
 
 ### Identity Administration
-Manages users, roles, permissions, and group memberships with strong RBAC enforcement.
+Identities represent end users (one per external user), isolating state, files, memory, drive, and usage aggregation.
 
 - Key Operations
-  - Create/update/delete users and groups
-  - Assign roles and permissions
-  - Enable/disable accounts
-  - Bulk provisioning and deprovisioning
-  - Audit trail for identity changes
+  - Create Identity with `external_id` (B3Networks identifier); duplicate `external_id` returns 409 conflict.
+  - Disable/enable: a disabled Identity rejects new execution requests (409 `identity_disabled`); in-flight executions complete.
+  - Clear (wipe user data) and delete lifecycle operations.
+  - Manage Identity Config overrides and per-Identity Vaults (created with that Identity's SAT, not the Administrator SAT).
 
 - Example Workflow
-  - Admin creates a user
-  - Assigns roles based on policy
-  - Verifies RBAC constraints
-  - Persists identity data
-  - Logs the action
+  - First contact from a phone number → create Identity with `external_id`
+  - Store the `external_id → identity_id` mapping in the Mapping Store
+  - Apply Identity Config overrides as needed
+  - Administrative lifecycle actions are audit-logged
 
 ```mermaid
 sequenceDiagram
-participant Admin as "Admin"
-participant API as "Admin REST API"
-participant Auth as "Auth/RBAC"
-participant ID as "Identity Service"
-participant Audit as "Audit Logger"
-Admin->>API : "POST /api/admin/users"
-API->>Auth : "Validate admin role"
-Auth-->>API : "Authorized"
-API->>ID : "Create user & assign roles"
-ID-->>API : "User created"
-API->>Audit : "Log identity change"
-Audit-->>API : "Logged"
-API-->>Admin : "201 Created"
+participant ADM as "Admin Module"
+participant GW as "Forward API Gateway"
+participant ID as "Identities"
+participant AUD as "Audit Log"
+ADM->>GW : "POST /identities (external_id)"
+GW->>ID : "Create identity"
+ID-->>ADM : "201 Created (idn_…)"
+Note over ADM,ID : "Duplicate external_id → 409 conflict"
+ADM->>GW : "POST /identities/{id}/disable"
+GW->>AUD : "Record lifecycle action"
+GW-->>ADM : "Disabled (new requests → 409 identity_disabled)"
 ```
 
 **Diagram sources**
@@ -197,29 +160,24 @@ API-->>Admin : "201 Created"
 **Section sources**
 - [B3Networks Qoder Integration Architecture.html:1-200](file://B3Networks Qoder Integration Architecture.html#L1-L200)
 
-### Usage Analytics
-Provides aggregated metrics, dashboards, and exportable reports.
+### Usage Analytics and Reconciliation
+Usage is accounted in Credits at three levels, reconciled against a B3-side ledger storing `external_id`, `identity_id`, `session_id`, `total_credits`.
 
-- Key Operations
-  - Query metrics by time range and dimensions
-  - Generate dashboards and charts
-  - Export reports (CSV/JSON/PDF)
-  - Configure alert thresholds
-
-- Example Workflow
-  - Admin requests analytics for last 30 days
-  - Backend aggregates usage data
-  - Returns structured metrics
-  - Optionally triggers alerts if thresholds exceeded
+- Reconciliation ladder
+  1. Per-request: sum `span.model_request_end.model_usage.credits` increments, deduplicated by event ID.
+  2. Per-session: latest `session.usage.total_credits` snapshot.
+  3. Hourly aggregates: `GET /usage/identities|templates` (Beijing-time whole hours, ≤744 h window) returning `active_identities`, `session_count`, `active_seconds`, `credits`.
+- Each Service Account has a dedicated Credits pool and per-Account quota; budget exhaustion returns 400 for new executions while running ones complete.
 
 ```mermaid
 flowchart TD
-Req(["Request Analytics"]) --> Aggregate["Aggregate Metrics"]
-Aggregate --> Thresholds{"Exceeds Thresholds?"}
-Thresholds --> |Yes| Alert["Trigger Alert"]
-Thresholds --> |No| Return["Return Metrics"]
-Alert --> Return
-Return --> End(["Done"])
+Start(["Reconciliation run"]) --> L1["Sum span.model_request_end credits (dedup by event id)"]
+L1 --> L2["Compare with session.usage.total_credits"]
+L2 --> L3["Fetch hourly usage aggregates (≤744h window)"]
+L3 --> Ledger["Compare with B3 ledger"]
+Ledger --> Match{"Consistent?"}
+Match --> |Yes| Done(["Report OK"])
+Match --> |No| Investigate["Flag drift for investigation"]
 ```
 
 **Diagram sources**
@@ -228,86 +186,28 @@ Return --> End(["Done"])
 **Section sources**
 - [B3Networks Qoder Integration Architecture.html:1-200](file://B3Networks Qoder Integration Architecture.html#L1-L200)
 
-### System Monitoring
-Monitors system health, resource utilization, and performance indicators.
-
-- Key Operations
-  - Health checks and status endpoints
-  - Resource utilization metrics
-  - Error rate and latency tracking
-  - Alerting and escalation
-
-- Example Workflow
-  - Admin queries health endpoint
-  - Monitoring service collects status
-  - Returns health summary
-  - Alerts triggered if critical issues detected
-
-```mermaid
-sequenceDiagram
-participant Admin as "Admin"
-participant API as "Admin REST API"
-participant MON as "Monitoring Service"
-participant Alert as "Alerting Engine"
-Admin->>API : "GET /api/admin/health"
-API->>MON : "Collect health metrics"
-MON-->>API : "Health summary"
-API->>Alert : "Evaluate thresholds"
-Alert-->>API : "Alert status"
-API-->>Admin : "200 OK with health"
-```
-
-**Diagram sources**
-- [B3Networks Qoder Integration Architecture.html:1-200](file://B3Networks Qoder Integration Architecture.html#L1-L200)
-
-**Section sources**
-- [B3Networks Qoder Integration Architecture.html:1-200](file://B3Networks Qoder Integration Architecture.html#L1-L200)
-
-### Reporting & Dashboards
-Supports predefined and custom reports with scheduled delivery and role-scoped visibility.
-
-- Key Operations
-  - Build custom reports
-  - Schedule report generation
-  - Export in multiple formats
-  - Control visibility by roles
-
-- Example Workflow
-  - Admin selects report template
-  - Configures filters and schedule
-  - Generates and delivers report
-  - Logs execution and outcomes
-
-```mermaid
-flowchart TD
-Select["Select Report Template"] --> Configure["Configure Filters & Schedule"]
-Configure --> Generate["Generate Report"]
-Generate --> Deliver["Deliver Report"]
-Deliver --> Log["Log Execution"]
-Log --> End(["Complete"])
-```
-
-**Diagram sources**
-- [B3Networks Qoder Integration Architecture.html:1-200](file://B3Networks Qoder Integration Architecture.html#L1-L200)
+### Administrative Security
+- Credential chain: SA Key (secrets store) → Administrator SAT (≤12 h, cached in process memory). The SA Key never leaves the Token Manager.
+- Rotation/revocation of the SA Key happens in the Qoder console; Identity SATs are revocable immediately via `auth_token_id`.
+- Scope separation: Administrator SAT for templates/identities/usage; Identity SAT for session requests and Identity Vaults.
+- All administrative operations (member, identity, model, billing, Service Account Key lifecycle) are captured in the organization Audit Log.
 
 **Section sources**
 - [B3Networks Qoder Integration Architecture.html:1-200](file://B3Networks Qoder Integration Architecture.html#L1-L200)
 
 ## Dependency Analysis
-The Admin Module depends on authentication/RBAC services, template and identity services, analytics aggregation, and monitoring systems. Integrations with B3Networks and Qoder are facilitated through well-defined interfaces.
+- Token Manager: supplies the Administrator SAT for every admin request.
+- Forward admin APIs: templates, identities, usage endpoints at `https://api.qoder.com/api/v1/forward`.
+- Mapping Store / B3 ledger: reconciliation compares Qoder aggregates with B3-side records.
+- Event stream: per-request and per-session usage events feed ladder levels 1–2.
 
 ```mermaid
-graph TB
-Admin["Admin REST API"] --> Auth["Auth/RBAC"]
-Admin --> TM["Template Service"]
-Admin --> ID["Identity Service"]
-Admin --> UA["Usage Analytics"]
-Admin --> MON["Monitoring"]
-TM --> B3["B3Networks"]
-ID --> B3
-UA --> B3
-MON --> B3
-B3 --- Q["Qoder"]
+graph LR
+ADM["Admin Module"] --> TM["Token Manager"]
+TM --> SAT["Administrator SAT"]
+ADM --> API["Forward admin APIs"]
+ADM --> LEDGER["B3 usage ledger"]
+EVENTS["session.usage / span events"] --> ADM
 ```
 
 **Diagram sources**
@@ -317,41 +217,25 @@ B3 --- Q["Qoder"]
 - [B3Networks Qoder Integration Architecture.html:1-200](file://B3Networks Qoder Integration Architecture.html#L1-L200)
 
 ## Performance Considerations
-- Use pagination and filtering for large datasets in analytics and reporting.
-- Cache frequently accessed configuration and template metadata.
-- Implement asynchronous processing for bulk operations and report generation.
-- Monitor latency and throughput; set alert thresholds for degradation.
-- Optimize database queries and indexing for high-volume analytics.
+- Cache the Administrator SAT in process memory and renew before expiry; avoid an exchange per request.
+- Batch usage reconciliation hourly; respect the 744 h maximum query window.
+- Dedup usage events by event ID before summing to keep reconciliation idempotent.
+- Keep Template payloads within limits (128 tools / 20 MCP servers) to avoid rejected submissions.
 
 [No sources needed since this section provides general guidance]
 
 ## Troubleshooting Guide
 Common issues and resolutions:
-
-- Authentication Failures
-  - Verify tokens and role assignments.
-  - Check RBAC policies and permission scopes.
-  - Review audit logs for failed attempts.
-
-- Template Validation Errors
-  - Inspect schema mismatches and policy violations.
-  - Validate input files and encoding.
-  - Re-run validation with detailed error messages.
-
-- Analytics Delays
-  - Check aggregation pipeline health.
-  - Verify data source connectivity.
-  - Adjust batch sizes and scheduling intervals.
-
-- Monitoring Gaps
-  - Ensure health endpoints are reachable.
-  - Confirm metric collection agents are running.
-  - Review alerting configurations and thresholds.
+- `401`/`403` on admin requests: Administrator SAT expired or wrong scope — re-exchange with scope `qca.access forward.access`.
+- `409` on Identity creation: duplicate `external_id`; look up the existing Identity instead of creating a new one.
+- `409 identity_disabled` on session requests: the Identity is disabled; re-enable it via the admin API if intended.
+- Usage query rejected: `start_at`/`end_at` must be whole hours in Beijing time with a window ≤744 h.
+- Credit drift: run the reconciliation ladder top-down; check event-ID dedup first, then session snapshots, then hourly aggregates.
 
 **Section sources**
 - [B3Networks Qoder Integration Architecture.html:1-200](file://B3Networks Qoder Integration Architecture.html#L1-L200)
 
 ## Conclusion
-The Admin Module provides robust administrative capabilities across template management, identity administration, usage analytics, and system monitoring. By leveraging RBAC, audit logging, and operational monitoring, administrators can safely manage resources, enforce policies, and maintain system reliability. The documented workflows and API patterns enable consistent and secure administrative operations within the B3Networks and Qoder integration context.
+The Admin Module is a thin, token-secured administrative client over the Qoder Forward admin APIs: it manages Templates and end-user Identities, and reconciles Credits usage through a three-level ladder against the B3 ledger. Its security model is the SA Key → Administrator SAT chain with organization-level audit logging — not a standalone RBAC or dashboard system.
 
 [No sources needed since this section summarizes without analyzing specific files]

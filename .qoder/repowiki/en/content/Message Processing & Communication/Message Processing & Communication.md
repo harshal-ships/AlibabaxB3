@@ -18,7 +18,7 @@
 
 ## Introduction
 
-This document provides comprehensive technical documentation for the B3Networks Qoder Integration system's message processing and communication capabilities. The system integrates telecom operations through AgentDuet SDK with AI processing via Qoder Cloud Agents, supporting multiple communication channels including WhatsApp, SMS, and voice conversations.
+This document provides comprehensive technical documentation for the B3Networks Qoder Integration system's message processing and communication capabilities. The system integrates telecom operations through the `agentduet==1.1.0b13` Python SDK with AI processing via Qoder Cloud Agents. In-scope channels are WhatsApp (`WA`) text and Virtual Number / Telco Voice (`TELCO`) calls; DDUET / BaChat is out of scope, and there is no SMS channel.
 
 The architecture implements a sophisticated message routing system that handles text messages across different channels, real-time audio relay for voice conversations, and event streaming using Server-Sent Events (SSE) for real-time updates and progress tracking. The system includes robust error handling, message transformation between telecom formats and AI agent formats, and performance optimization features.
 
@@ -30,8 +30,7 @@ The B3Networks Qoder Integration follows a layered architecture with clear separ
 graph TB
 subgraph "Communication Channels"
 WA[WhatsApp Channel]
-SMS[SMS Channel]
-VOICE[Voice Channel]
+VOICE[Telco Voice Channel]
 end
 subgraph "Message Processing Layer"
 MRF[Message Routing Framework]
@@ -49,7 +48,6 @@ MQ[(Message Queue)]
 LOG[(Audit Logs)]
 end
 WA --> MRF
-SMS --> MRF
 VOICE --> MRF
 MRF --> MTF
 MTF --> EQ
@@ -73,7 +71,7 @@ EQ --> LOG
 The Message Routing Framework serves as the central hub for directing incoming messages from various channels to appropriate processing pipelines. It handles protocol conversion, message validation, and load balancing across available processors.
 
 Key responsibilities include:
-- Protocol adaptation for WhatsApp, SMS, and voice channels
+- Protocol adaptation for WhatsApp text and Telco voice via the AgentDuet SDK's `SessionManager` notifications (`IncomingMessage`, `IncomingCallNotification`)
 - Message format normalization
 - Priority-based routing decisions
 - Load distribution across processing instances
@@ -166,48 +164,39 @@ EndCall --> Cleanup["Cleanup Resources"]
 The WhatsApp channel implementation handles rich media messages, text formatting, and delivery receipts. Messages are processed through a standardized pipeline that ensures compatibility with WhatsApp's API constraints.
 
 Processing workflow:
-1. **Message Reception**: Receive webhook notifications from WhatsApp Business API
-2. **Content Extraction**: Parse message content, attachments, and metadata
+1. **Message Reception**: Receive `IncomingMessage` via `@sm.on_incoming_message` on the SDK's persistent SessionManager connection (no HTTP webhooks); `msg.payload` carries the raw WhatsApp webhook `content` node
+2. **Content Extraction**: Parse message content, attachments, and metadata from the payload; dedup on `IncomingMessage.id` (at-least-once delivery)
 3. **Format Conversion**: Convert to internal message format
-4. **AI Processing**: Send to Qoder Cloud Agents for intelligent response generation
-5. **Response Formatting**: Adapt AI response to WhatsApp message format
-6. **Delivery**: Send response through WhatsApp API with delivery tracking
+4. **AI Processing**: Send to Qoder Cloud Agents for intelligent response generation (`user.message` on a Forward Session)
+5. **Response Formatting**: Adapt the `agent.message` reply to a WhatsApp send payload
+6. **Delivery**: `session.send_message(SendWAMessage(...), conversation=msg.conversation)`; check `SendMessageResult.success` and retry with a stable `client_msg_id`
 
-#### SMS Channel Processing
+#### Telco Voice Channel
 
-SMS processing focuses on character limitations, encoding support, and carrier compatibility. The system handles Unicode characters, concatenation for long messages, and carrier-specific optimizations.
-
-Key features:
-- Character encoding detection and conversion
-- Message segmentation for long texts
-- Carrier-specific formatting rules
-- Delivery status monitoring
-- Error handling for failed deliveries
+Voice calls arrive as `IncomingCallNotification` on `@sm.on_incoming_call` and are claimed with `session.process_call(noti)` within 10 seconds. Audio is bidirectional PCM16 (`CallAudioConfig.sample_rate` of 8000/16000/24000 Hz), read per party via `call.caller.audio_stream()` / `call.callee.audio_stream()` and sent via `call.send_audio()`. See [Voice Conversations](Voice%20Conversations.md) for the Realtime relay.
 
 #### Message Transformation Pipeline
 
 ```mermaid
 classDiagram
-class Message {
+class IncomingMessage {
 +string id
-+string channel
-+string sender
-+string recipient
-+string content
-+map~string,string~ metadata
-+datetime timestamp
++string subscriber_id
++Address from_address
++Address to_address
++Network network
++dict payload
++string session_id
++string conversation
 }
-class WhatsAppMessage {
-+string messageId
-+string type
-+array attachments
-+boolean delivered
+class SendWAMessage {
++string api_version
++dict data
 }
-class SMSMessage {
-+string smsId
-+string encoding
-+integer parts
-+boolean sent
+class SendMessageResult {
++boolean success
++string error_code
++string error_content
 }
 class AIMessage {
 +string sessionId
@@ -216,15 +205,16 @@ class AIMessage {
 +array toolCalls
 +map~string,string~ context
 }
-Message <|-- WhatsAppMessage
-Message <|-- SMSMessage
-Message <|-- AIMessage
+IncomingMessage --> SendWAMessage : "reply target = from_address"
+SendWAMessage --> SendMessageResult : "send_message() result"
+IncomingMessage --> AIMessage : "user.message"
+AIMessage --> SendWAMessage : "agent.message reply"
 class MessageTransformer {
 +transformToInternal(message) Message
 +transformToExternal(message, channel) Message
 +validateMessage(message) boolean
 }
-MessageTransformer --> Message : "processes"
+MessageTransformer --> IncomingMessage : "processes"
 ```
 
 **Diagram sources**
@@ -295,7 +285,7 @@ SSE->>EventBus : Subscribe to session events
 EventBus-->>SSE : Session events
 SSE-->>Client : event : user.message\n data : {...}\n\n
 SSE-->>Client : event : agent.message\n data : {...}\n\n
-SSE-->>Client : event : tool.call\n data : {...}\n\n
+SSE-->>Client : event : agent.custom_tool_use\n data : {...}\n\n
 Note over Client,SSE : Connection maintained for session duration
 ```
 
@@ -308,12 +298,14 @@ The system supports various event types for comprehensive monitoring:
 
 | Event Type | Purpose | Data Fields |
 |------------|---------|-------------|
-| `user.message` | User input received | session_id, content, timestamp |
-| `agent.message` | AI response generated | session_id, content, model_usage |
-| `tool.call` | Tool execution initiated | tool_name, input_params, session_id |
-| `tool.result` | Tool execution completed | tool_name, result, execution_time |
-| `session.created` | New session started | session_id, template_id, identity_id |
-| `session.ended` | Session terminated | session_id, reason, total_credits |
+| `user.message` | User input sent by the Backend Server | session_id, content (text/image) |
+| `agent.message` | Agent reply text | session_id, content |
+| `session.status_running` / `session.status_idle` | Session status changes; idle carries `stop_reason.type` | session_id, stop_reason |
+| `agent.tool_use` / `agent.tool_result` | Built-in tool call and result | session_id, name, input, result |
+| `agent.mcp_tool_use` / `agent.mcp_tool_result` | MCP tool call and result | session_id, name, input, result |
+| `agent.custom_tool_use` | Custom tool call executed by the Backend Server | id, session_id, name, input |
+| `span.model_request_end` | End of one model request | model_usage.credits increment |
+| `session.usage` | Cumulative usage snapshot | model_credits, sandbox_runtime_credits, total_credits |
 
 **Section sources**
 - [B3Networks Qoder Integration Architecture.html:700-1200](file://B3Networks Qoder Integration Architecture.html#L700-L1200)
@@ -327,8 +319,8 @@ The system relies on several external services and SDKs:
 ```mermaid
 graph LR
 subgraph "External Services"
-WA_API[WhatsApp Business API]
-SMS_GW[SMS Gateway]
+WA_API[WhatsApp via AgentDuet]
+TELCO_NET[Telco Voice via AgentDuet]
 QODER[Qoder Cloud Agents]
 SPEECH[Speech Services]
 end
@@ -339,7 +331,7 @@ STREAMING[Event Streaming]
 STORAGE[Session Storage]
 end
 WA_API --> ROUTER
-SMS_GW --> ROUTER
+TELCO_NET --> ROUTER
 ROUTER --> TRANSFORMER
 TRANSFORMER --> QODER
 QODER --> STREAMING
@@ -437,7 +429,7 @@ The system provides comprehensive logging and monitoring capabilities:
 The B3Networks Qoder Integration system provides a robust, scalable platform for multi-channel communication with AI-powered intelligence. The architecture successfully separates concerns between communication channels, message processing, and AI integration while maintaining high performance and reliability.
 
 Key achievements include:
-- **Multi-Channel Support**: Unified interface for WhatsApp, SMS, and voice communications
+- **Multi-Channel Support**: Unified interface for WhatsApp text and Telco voice communications
 - **Real-Time Processing**: Low-latency message handling and voice conversation support
 - **Scalable Architecture**: Microservices design enabling horizontal scaling
 - **Comprehensive Monitoring**: Full observability through event streaming and logging

@@ -17,7 +17,7 @@
 9. [Conclusion](#conclusion)
 
 ## Introduction
-This document explains the inbound message flow for the B3Networks Qoder Integration. It covers how messages from channels such as WhatsApp and SMS are routed through AgentDuet to the Backend Server, then forwarded to Qoder Cloud Agents, processed by the agent loop, and returned back to the originating channel. It also documents identity mapping, conversation context management, voice handling, error handling, and performance considerations.
+This document explains the inbound message flow for the B3Networks Qoder Integration. It covers how WhatsApp messages and Telco voice calls are routed through AgentDuet to the Backend Server (via the `agentduet==1.1.0b13` Python SDK), then forwarded to Qoder Cloud Agents, processed by the agent loop, and returned back to the originating channel. It also documents identity mapping, conversation context management, voice handling, error handling, and performance considerations. Scope: WhatsApp (`WA`) and Virtual Number / Telco Voice (`TELCO`) only; DDUET / BaChat is out of scope, and there is no SMS channel.
 
 ## Project Structure
 The repository contains a single architecture guide that defines the target integration design, components, authentication model, channel patterns, and event flows. The inbound message flow is described across the overview, scope, authentication, tool integration, session states, and voice sections.
@@ -25,8 +25,8 @@ The repository contains a single architecture guide that defines the target inte
 ```mermaid
 graph TB
 subgraph "Channels"
-WA["WhatsApp"]
-SMS["SMS / Telco Channel"]
+WA["WhatsApp (WA)"]
+TELCO["Virtual Number / Telco Voice (TELCO)"]
 end
 subgraph "AgentDuet and B3 Resources"
 AD["AgentDuet<br/>Telecom Layer"]
@@ -52,7 +52,7 @@ MB["Managed Sandbox<br/>Ubuntu 22.04 · Built-in tools"]
 MCP["MCP Connector<br/>Credentials from Vault"]
 end
 WA --> AD
-SMS --> AD
+TELCO --> AD
 AD --> SDKA
 SDKA --> ISSM
 ISSM --> FC
@@ -69,7 +69,7 @@ GW --> |SSE event stream| FC
 FC --> SDKA
 SDKA --> AD
 AD --> WA
-AD --> SMS
+AD --> TELCO
 SDKA -. audio relay .-> RT
 RT -. WSS PCM16 .-> SDKA
 TM --> SEC
@@ -83,9 +83,9 @@ TM --> GW
 - [B3Networks Qoder Integration Architecture.html:120-200](file://B3Networks Qoder Integration Architecture.html#L120-L200)
 
 ## Core Components
-- Channels: WhatsApp and other text channels; Telco network with NGage numbers for SMS-like paths.
+- Channels: WhatsApp (`Network.WA`) for text; Virtual Number / Telco Voice (`Network.TELCO`) for calls. DDUET / BaChat is out of scope.
 - AgentDuet: Telecom layer providing numbers, voice, messaging, and connection/session management.
-- AgentDuet SDK Adapter: Receives inbound sessions and text replies via the AgentDuet SDK; relays call audio for real-time conversations.
+- AgentDuet SDK Adapter: Holds one `SessionManager` connection (`async with SessionManager(config)`); receives `IncomingMessage` via `@sm.on_incoming_message` and `IncomingCallNotification` via `@sm.on_incoming_call`; sends replies with `session.send_message(SendWAMessage(...))`; relays call audio (`call.caller.audio_stream()` / `call.send_audio()`) for real-time conversations.
 - Identity and Session Mapper: Maps external user identifiers to Forward identity_id and maps conversations to session_id.
 - Forward Client: Creates sessions, submits events, consumes SSE streams, and implements retry/backoff.
 - Tool Handlers: Executes custom tools against B3 internal APIs or AgentDuet session actions.
@@ -96,11 +96,11 @@ TM --> GW
 - [B3Networks Qoder Integration Architecture.html:120-200](file://B3Networks Qoder Integration Architecture.html#L120-L200)
 
 ## Architecture Overview
-The inbound path starts at a channel (WhatsApp or SMS), enters AgentDuet, and is handled by the Backend Server’s AgentDuet SDK Adapter. The adapter normalizes the inbound message and uses the Identity and Session Mapper to resolve identity_id and session_id. The Forward Client then sends a user.message event to the appropriate session on Qoder Cloud Agents over HTTPS using an Identity SAT. The agent loop processes the message, may call custom tools or MCP services, and emits events. Responses (agent.message) are streamed back via SSE to the Backend Server, which delivers them to the originating channel through AgentDuet.
+The inbound path starts at a channel (WhatsApp text or a Telco voice call), enters AgentDuet, and is delivered over the SDK's persistent SessionManager connection to the Backend Server’s AgentDuet SDK Adapter (no HTTP webhooks are involved). The adapter normalizes the inbound message and uses the Identity and Session Mapper to resolve identity_id and session_id. The Forward Client then sends a user.message event to the appropriate session on Qoder Cloud Agents over HTTPS using an Identity SAT. The agent loop processes the message, may call custom tools or MCP services, and emits events. Responses (agent.message) are streamed back via SSE to the Backend Server, which delivers them to the originating channel through AgentDuet.
 
 ```mermaid
 sequenceDiagram
-participant CH as "Channel<br/>WhatsApp/SMS"
+participant CH as "Channel<br/>WhatsApp / Telco Voice"
 participant AD as "AgentDuet"
 participant SDKA as "AgentDuet SDK Adapter"
 participant MAP as "Identity and Session Mapper"
@@ -109,8 +109,8 @@ participant GW as "Forward API Gateway"
 participant AL as "Agent Loop"
 participant TH as "Tool Handlers"
 participant BIZ as "B3 Business Systems"
-CH->>AD : Inbound message
-AD->>SDKA : Inbound session/event
+CH->>AD : Inbound message or call
+AD->>SDKA : IncomingMessage / IncomingCallNotification
 SDKA->>MAP : Resolve identity_id, session_id
 MAP-->>SDKA : identity_id, session_id
 SDKA->>FC : Prepare user.message
@@ -136,12 +136,12 @@ AD->>CH : Send response
 ## Detailed Component Analysis
 
 ### Inbound Message Processing Pipeline
-- Entry point: AgentDuet receives inbound messages from channels and forwards them to the Backend Server via the AgentDuet SDK.
-- Normalization and routing: The AgentDuet SDK Adapter extracts sender metadata and delegates identity resolution to the Identity and Session Mapper.
+- Entry point: AgentDuet delivers inbound notifications over the SDK's SessionManager connection: `@sm.on_incoming_message` (WhatsApp) and `@sm.on_incoming_call` (Telco voice). Inbound calls must be claimed with `session.process_call(noti)` within 10 seconds.
+- Normalization and routing: The AgentDuet SDK Adapter extracts `subscriber_id`, `from_address` and `payload` from the `IncomingMessage` and delegates identity resolution to the Identity and Session Mapper. Inbound delivery is at-least-once: dedup messages on `IncomingMessage.id` and calls on `call_id`.
 - Context binding: The mapper returns identity_id and session_id so the Forward Client can address the correct session on Qoder Cloud Agents.
 - Event submission: The Forward Client posts a user.message event to the Forward API Gateway using an Identity SAT scoped to the user’s identity.
 - Agent processing: The agent loop plans, reasons, and may invoke custom tools or MCP services.
-- Response delivery: The agent emits agent.message events; the Backend Server consumes the SSE stream and routes the reply back through AgentDuet to the original channel.
+- Response delivery: The agent emits agent.message events; the Backend Server consumes the SSE stream and routes the reply back through `session.send_message(SendWAMessage(...), conversation=msg.conversation)` to the original channel.
 
 ```mermaid
 flowchart TD
@@ -300,14 +300,14 @@ Active --> Idle : "Close session"
 - [B3Networks Qoder Integration Architecture.html:120-200](file://B3Networks Qoder Integration Architecture.html#L120-L200)
 
 ## Dependency Analysis
-- Channel dependencies: WhatsApp and SMS depend on AgentDuet for telecom access.
+- Channel dependencies: WhatsApp and Telco voice depend on AgentDuet for telecom access; the Backend Server pins `agentduet==1.1.0b13` (Python 3.12+).
 - Backend Server dependencies: AgentDuet SDK Adapter depends on AgentDuet SDK; Identity and Session Mapper depends on Mapping Store; Forward Client depends on Forward API Gateway and Token Manager; Tool Handlers depend on B3 Business Systems.
 - Qoder Cloud Agents dependencies: Forward Layer depends on Template and Identity configuration; Agent Loop depends on Model Catalog, Sessions and Events, Managed Sandbox, and MCP Connector.
 
 ```mermaid
 graph LR
 WA["WhatsApp"] --> AD["AgentDuet"]
-SMS["SMS"] --> AD
+TELCO["Telco Voice"] --> AD
 AD --> SDKA["AgentDuet SDK Adapter"]
 SDKA --> MAP["Mapping Store"]
 SDKA --> ISSM["Identity and Session Mapper"]
@@ -346,7 +346,8 @@ Common issues and resolutions:
 - Authentication errors: Confirm SA Key availability, Administrator SAT issuance, and Identity SAT scoping. Check token lifetimes and cache validity.
 - SSE stream interruptions: Implement reconnection with backoff; verify network connectivity to api.qoder.com and /realtime endpoints.
 - Tool execution timeouts: Inspect Tool Handlers and B3 Business Systems for latency or outages; add circuit breakers and fallback responses.
-- Voice relay problems: Validate PCM16 format, sample rate, and WebSocket stability; check audio relay between AgentDuet and Realtime API.
+- Voice relay problems: Validate PCM16 format, sample rate (`CallAudioConfig.sample_rate` is 8000/16000/24000), and WebSocket stability; check audio relay between AgentDuet and Realtime API. `CallClosedError` on `send_audio()` is the normal stop signal after hangup.
+- Unclaimed incoming calls: A call nobody claims within 10 seconds follows the connector's `call_fallback` policy (connect without agent or drop); a late claim raises `CallNotFoundError`.
 
 **Section sources**
 - [B3Networks Qoder Integration Architecture.html:120-200](file://B3Networks Qoder Integration Architecture.html#L120-L200)

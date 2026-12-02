@@ -219,8 +219,8 @@ Gateway-->>Client : 201 Created (session_id)
 Client->>SSE : Connect to SSE stream
 SSE-->>Client : agent.message events
 SSE-->>Client : agent.custom_tool_use events
-Client->>Gateway : POST /events (tool results)
-SSE-->>Client : agent.stop (session complete)
+Client->>Gateway : POST /sessions/{id}/events (tool results)
+SSE-->>Client : session.status_idle (end_turn)
 ```
 
 **Diagram sources**

@@ -287,7 +287,7 @@ participant Gateway as "Forward API Gateway"
 participant Cloud as "Agent Loop"
 participant Tool as "Tool Handler"
 participant Business as "B3 Business System"
-Backend->>Gateway : POST /sessions/events with user.message
+Backend->>Gateway : POST /sessions/{id}/events with user.message
 Gateway-->>Cloud : user.message
 Cloud-->>Gateway : agent.custom_tool_use
 Gateway-->>Backend : session.status_idle requires_action
@@ -295,7 +295,7 @@ Backend->>Tool : Execute lookup_order(order_id)
 Tool->>Business : Query order status
 Business-->>Tool : Order result
 Tool-->>Backend : Structured result
-Backend->>Gateway : POST /sessions/events with user.custom_tool_result
+Backend->>Gateway : POST /sessions/{id}/events with user.custom_tool_result
 Gateway-->>Cloud : Resume processing
 Cloud-->>Gateway : agent.message reply
 ```

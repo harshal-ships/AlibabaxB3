@@ -99,7 +99,7 @@ Validate prerequisites by confirming:
 - [B3Networks Qoder Integration Architecture.html:1-200](file://B3Networks%20Qoder%20Integration%20Architecture.html#L1-L200)
 
 ### System Requirements
-- Supported Python version as defined by the project (check the SDK requirements)
+- Python **3.12+** (required by `agentduet==1.1.0b13`)
 - Sufficient CPU and memory for your workload
 - Disk space for logs and artifacts
 - Container runtime (if using containers): Docker Engine or compatible
@@ -108,14 +108,16 @@ Validate prerequisites by confirming:
 - [B3Networks Qoder Integration Architecture.html:1-200](file://B3Networks%20Qoder%20Integration%20Architecture.html#L1-L200)
 
 ### Dependency Installation Procedures
-- Install the Python SDK qca-sdk using your preferred package manager
+- Install the AgentDuet SDK pinned: `pip install agentduet==1.1.0b13` (pulls `websockets>=15,<16`, `httpx>=0.27,<1`, `abxbus>=2.4,<3`)
+- Install the Qoder Python SDK `qca-sdk` for the Forward Client
+- Optional voice-model adapters: `pip install --pre "agentduet-adapters[<provider>]"` (production) or `pip install "agentduet[adapters]"` (experimentation)
 - Ensure virtual environments are used to isolate dependencies
 - Pin versions for reproducibility in CI/CD and production
 
 Recommended steps:
-- Create a virtual environment
-- Install qca-sdk and any additional dependencies
-- Verify imports and basic connectivity checks
+- Create a Python 3.12+ virtual environment
+- Install `agentduet==1.1.0b13`, `qca-sdk` and any additional dependencies
+- Verify imports (`import agentduet`, `from qca import Forward`) and basic connectivity checks
 
 **Section sources**
 - [B3Networks Qoder Integration Architecture.html:1-200](file://B3Networks%20Qoder%20Integration%20Architecture.html#L1-L200)
@@ -180,11 +182,19 @@ Steps:
 - [B3Networks Qoder Integration Architecture.html:1-200](file://B3Networks%20Qoder%20Integration%20Architecture.html#L1-L200)
 
 ### Environment Variables and Credential Management
-Typical variables include:
-- Endpoint URLs for AgentDuet and Qoder Cloud Agents
-- Authentication tokens or client IDs/secrets
+AgentDuet SDK variables (read by `SessionManagerConfig.create()` / `VoiceAgent.from_env()`):
+- `AGENTDUET_API_KEY` — connector API key from agentduet.com (secret)
+- `AGENTDUET_CONNECTOR_UUID` — connector UUID identifying the agent's connection point
+- `AGENTDUET_BASE_URL` — optional endpoint override (explicit `base_url=` wins; SDK warns on non-loopback `ws://` with plaintext credentials)
+
+Qoder variables:
+- `QODER_SA_KEY` — Service Account API Key from the secrets store (secret)
+- `QODER_API_BASE_URL` (`https://api.qoder.com`) and `QODER_OPENAPI_BASE_URL` (`https://openapi.qoder.sh`) — region-matched endpoints
+- `QODER_PAT` (`pt-…`) for development/testing only
+
+Other:
 - Feature flags and timeouts
-- Logging levels and output formats
+- Logging levels and output formats (SDK logs under the `agentduet` logger hierarchy; it configures nothing itself)
 
 Credential management:
 - Never commit secrets to source control
@@ -234,7 +244,8 @@ Reference the architecture document to map configuration fields to actual compon
 
 ## Dependency Analysis
 The integration depends on:
-- qca-sdk (Python SDK)
+- `agentduet==1.1.0b13` (AgentDuet Python SDK, Python 3.12+)
+- qca-sdk (Qoder Python SDK)
 - AgentDuet platform
 - Qoder Cloud Agents
 - Secrets manager (optional but recommended)
@@ -242,7 +253,8 @@ The integration depends on:
 
 ```mermaid
 graph LR
-SDK["qca-sdk"] --> App["Integration Runtime"]
+ADSDK["agentduet==1.1.0b13"] --> App["Integration Runtime"]
+SDK["qca-sdk"] --> App
 App --> AD["AgentDuet Platform"]
 App --> QA["Qoder Cloud Agents"]
 App --> Sec["Secrets Manager"]

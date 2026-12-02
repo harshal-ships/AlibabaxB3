@@ -2,335 +2,186 @@
 
 <cite>
 **Referenced Files in This Document**
-- [B3Networks Qoder Integration Architecture.html](file://B3Networks Qoder Integration Architecture.html)
+- [B3Networks Qoder Integration Architecture.html](file://B3Networks%20Qoder%20Integration%20Architecture.html)
+
+**External Sources**
+- [AgentDuet SDK 1.1.0b13 on PyPI](https://pypi.org/project/agentduet/1.1.0b13/)
+- [Qoder Forward — Create a session](https://docs.qoder.com/cloud-agents/api/forward/sessions/create)
 </cite>
 
 ## Table of Contents
-1. [Introduction](#introduction)
-2. [Project Structure](#project-structure)
-3. [Core Components](#core-components)
-4. [Architecture Overview](#architecture-overview)
-5. [Detailed Component Analysis](#detailed-component-analysis)
-6. [Dependency Analysis](#dependency-analysis)
-7. [Performance Considerations](#performance-considerations)
-8. [Troubleshooting Guide](#troubleshooting-guide)
-9. [Conclusion](#conclusion)
+1. [Introduction and Scope](#introduction-and-scope)
+2. [Inbound WhatsApp Messages](#inbound-whatsapp-messages)
+3. [Mapping to Qoder Sessions](#mapping-to-qoder-sessions)
+4. [Outbound Replies via SendWAMessage](#outbound-replies-via-sendwamessage)
+5. [Idempotency and Retry](#idempotency-and-retry)
+6. [Error Handling](#error-handling)
+7. [Agent-Initiated Outreach](#agent-initiated-outreach)
+8. [Performance and Ordering](#performance-and-ordering)
 
-## Introduction
-This document explains how text messages are handled across WhatsApp and SMS channels, focusing on message routing, format transformation between telecom protocols and AI agent formats, and response delivery mechanisms. It also documents integration with the AgentDuet SDK for channel-specific operations such as parsing, validation, and error handling. The goal is to provide a clear view of the end-to-end message lifecycle from receipt through processing to delivery, including retry and failure handling strategies.
+## Introduction and Scope
 
-## Project Structure
-The workspace contains a single architecture document that outlines the integration design. The implementation details referenced here are derived from that document’s descriptions of components, flows, and configuration options.
+Text messaging in this integration is **WhatsApp only** (`Network.WA`), carried by the `agentduet==1.1.0b13` Python SDK. There is no SMS channel: earlier assumptions about SMPP, sender IDs, segmentation and provider webhooks do not apply — the SDK delivers inbound messages over its persistent `SessionManager` WebSocket connection, not HTTP webhooks. DDUET / BaChat (`Network.DDUET`, `SendDduetMessage`) exists in the SDK but is **out of scope** for this integration.
 
-```mermaid
-graph TB
-A["B3Networks Qoder Integration Architecture.html"] --> B["Channel Ingestion (WhatsApp/SMS)"]
-A --> C["AgentDuet SDK Integration"]
-A --> D["Message Router"]
-A --> E["Format Transformer"]
-A --> F["AI Agent Processing"]
-A --> G["Response Delivery"]
-```
-
-**Diagram sources**
-- [B3Networks Qoder Integration Architecture.html:1-200](file://B3Networks Qoder Integration Architecture.html#L1-L200)
-
-**Section sources**
-- [B3Networks Qoder Integration Architecture.html:1-200](file://B3Networks Qoder Integration Architecture.html#L1-L200)
-
-## Core Components
-- Channel Ingestion Layer
-  - WhatsApp Ingestion: Receives inbound messages via the WhatsApp provider, normalizes payloads, and forwards them to the router.
-  - SMS Ingestion: Receives inbound messages via SMPP/HTTP endpoints, validates fields, and forwards them to the router.
-- AgentDuet SDK Integration
-  - Provides channel-specific helpers for parsing, validation, and error mapping.
-  - Exposes typed interfaces for sending responses back to channels.
-- Message Router
-  - Determines destination based on channel metadata, recipient identifiers, and routing rules.
-  - Enriches messages with context before invoking the transformer.
-- Format Transformer
-  - Converts inbound telecom payloads into the AI agent request schema.
-  - Converts outbound agent responses into channel-specific wire formats.
-- AI Agent Processing
-  - Executes business logic using the AI agent model(s).
-  - Returns structured responses or errors.
-- Response Delivery
-  - Maps agent responses to channel-specific delivery APIs.
-  - Handles acknowledgements, retries, and status updates.
-
-**Section sources**
-- [B3Networks Qoder Integration Architecture.html:1-200](file://B3Networks Qoder Integration Architecture.html#L1-L200)
-
-## Architecture Overview
-The system ingests messages from WhatsApp and SMS, routes them through a central router, transforms them into an AI agent-compatible format, processes them with the AI agent, and delivers responses back to the originating channel.
+The end-to-end pattern is the architecture's **Direct Conversation**: the Backend Server sends the customer's message text as `user.message` to a Qoder Forward Session and delivers the `agent.message` reply back through the AgentDuet SDK.
 
 ```mermaid
 sequenceDiagram
-participant W as "WhatsApp Provider"
-participant S as "SMS Provider"
-participant IN as "Ingestion Layer"
-participant RT as "Message Router"
-participant TR as "Format Transformer"
-participant AG as "AI Agent"
-participant DL as "Delivery Layer"
-W->>IN : "Inbound WhatsApp message"
-S->>IN : "Inbound SMS message"
-IN->>RT : "Normalized payload + channel metadata"
-RT->>TR : "Route decision + enriched context"
-TR->>AG : "AI agent request (canonical format)"
-AG-->>TR : "AI agent response"
-TR->>DL : "Channel-specific response payload"
-DL-->>W : "Deliver WhatsApp reply"
-DL-->>S : "Deliver SMS reply"
+participant Cust as "Customer (WhatsApp)"
+participant AD as "AgentDuet"
+participant SM as "SessionManager<br/>(Backend Server)"
+participant MAP as "Identity & Session Mapper"
+participant FC as "Forward Client"
+participant QA as "Qoder Cloud Agents"
+Cust->>AD : WhatsApp message
+AD->>SM : IncomingMessage (@sm.on_incoming_message)
+SM->>MAP : resolve external_id → identity_id, conversation → sess_…
+SM->>FC : user.message text
+FC->>QA : POST /sessions/{id}/events (Identity SAT)
+QA-->>FC : SSE agent.message
+FC->>SM : reply text
+SM->>AD : session.send_message(SendWAMessage, conversation=msg.conversation)
+AD->>Cust : WhatsApp reply
 ```
 
-**Diagram sources**
-- [B3Networks Qoder Integration Architecture.html:1-200](file://B3Networks Qoder Integration Architecture.html#L1-L200)
+**Section sources**
+- [B3Networks Qoder Integration Architecture.html — Channel Patterns, Message Flow](file://B3Networks%20Qoder%20Integration%20Architecture.html)
+- [AgentDuet SDK 1.1.0b13 README — Reply to a WhatsApp message](https://pypi.org/project/agentduet/1.1.0b13/)
 
-## Detailed Component Analysis
+## Inbound WhatsApp Messages
 
-### Message Routing Logic
-- Inputs: Channel type, sender/receiver identifiers, message content, timestamps, and optional headers.
-- Decision factors:
-  - Channel type (WhatsApp vs SMS)
-  - Recipient identity and routing rules
-  - Feature flags or tenant-level configurations
-- Outputs: Target handler or queue for further processing.
+Register one handler on the `SessionManager`; every inbound message on every channel arrives there, so branch on `msg.network` with an explicit `else` (unknown channels parse to `Network.UNKNOWN` rather than raising):
 
-```mermaid
-flowchart TD
-Start(["Receive normalized message"]) --> CheckChannel{"Channel Type?"}
-CheckChannel --> |WhatsApp| RouteWA["Apply WhatsApp routing rules"]
-CheckChannel --> |SMS| RouteSMS["Apply SMS routing rules"]
-RouteWA --> Enrich["Enrich with channel context"]
-RouteSMS --> Enrich
-Enrich --> Dispatch["Dispatch to transformer/handler"]
+```python
+from agentduet import IncomingMessage, Network
+
+@sm.on_incoming_message
+async def on_message(msg: IncomingMessage):
+    if msg.network is not Network.WA:
+        return  # only WhatsApp is in scope
+    ...
 ```
 
-**Diagram sources**
-- [B3Networks Qoder Integration Architecture.html:1-200](file://B3Networks Qoder Integration Architecture.html#L1-L200)
+`IncomingMessage` fields used by the Backend Server:
+
+| Field | Use |
+|---|---|
+| `id` | Server-generated unique id — the inbound dedup key (delivery is at-least-once) |
+| `subscriber_id` | The B3 business identity (the WhatsApp Business number); pass to `open_session()` |
+| `from_address` | The customer's `Address`; `from_address.value` is the reply target and the `external_id` basis for the Qoder Identity |
+| `payload` | The raw WhatsApp webhook `content` node as a dict; its shape depends on the message type (text, button, image, …) — inspect it to extract text or decide how to reply |
+| `session_id` | The AgentDuet session the server bound the message to, or `None` while the sender is anonymous |
+| `conversation` | Opaque per-customer conversation id derived by the server, stable forever — **echo it on sends, never construct one** |
+
+Text extraction reads the WhatsApp payload shape, e.g. `msg.payload["text"]["body"]` for a text message. Media and interactive types carry different nodes; handle or politely decline them per business rules.
 
 **Section sources**
-- [B3Networks Qoder Integration Architecture.html:1-200](file://B3Networks Qoder Integration Architecture.html#L1-L200)
+- [AgentDuet SDK 1.1.0b13 README — IncomingMessage, Reply to a WhatsApp message](https://pypi.org/project/agentduet/1.1.0b13/)
 
-### Format Transformation Between Telecom Protocols and AI Agent Formats
-- Inbound transformation:
-  - Extracts core fields (sender, receiver, body, media references).
-  - Normalizes encoding, timestamps, and locale.
-  - Produces a canonical AI agent request structure.
-- Outbound transformation:
-  - Maps agent response fields to channel-specific payloads.
-  - Adds required headers, templating markers, or attachment descriptors.
+## Mapping to Qoder Sessions
 
-```mermaid
-flowchart TD
-In["Telecom payload"] --> Parse["Parse and validate fields"]
-Parse --> Normalize["Normalize types and formats"]
-Normalize --> Canonical["Build AI agent request"]
-Canonical --> Process["Send to AI agent"]
-Process --> Resp["Receive AI agent response"]
-Resp --> MapOut["Map to channel response schema"]
-MapOut --> Wire["Wire to channel delivery API"]
+Two distinct session concepts must not be conflated:
+
+- **AgentDuet session** — ephemeral telecom handle. Open with `await sm.open_session(msg.session_id or new_session_id(), msg.subscriber_id)`; reusing the notification's `session_id` keeps the customer on one session and one concurrency slot. Server sessions idle-evict after ~60 s and are transparently re-opened on the next send.
+- **Qoder Forward Session** (`sess_…`) — one conversation under an Identity (`idn_…`) and Template (`tmpl_…`). The Identity/Session Mapper creates the Identity from the customer's phone number on first contact (`POST /api/v1/forward/identities` with `external_id`), creates a Session per conversation window (`POST /api/v1/forward/sessions` with `identity_id` + `template_id`), and reuses it across turns until a silence window triggers a new Session.
+
+The mapper's store keys the Qoder side on `(external_id, conversation)` so follow-ups land on the same `sess_…`, while the AgentDuet side is keyed by the notification's `session_id` / `subscriber_id`.
+
+**Section sources**
+- [B3Networks Qoder Integration Architecture.html — Resource Model and Multi-User Design](file://B3Networks%20Qoder%20Integration%20Architecture.html)
+- [Qoder Forward — Create an identity](https://docs.qoder.com/cloud-agents/api/forward/identities/create)
+- [Qoder Forward — Create a session](https://docs.qoder.com/cloud-agents/api/forward/sessions/create)
+
+## Outbound Replies via SendWAMessage
+
+`session.send_message()` takes a `SendWAMessage` whose `data` is a WhatsApp Cloud API send payload; the recipient is the payload's `to` field:
+
+```python
+from agentduet import SendWAMessage, new_session_id
+
+session = await sm.open_session(msg.session_id or new_session_id(), msg.subscriber_id)
+result = await session.send_message(
+    SendWAMessage(
+        api_version="v23.0",
+        data={
+            "messaging_product": "whatsapp",
+            "type": "text",
+            "to": msg.from_address.value,
+            "text": {"body": reply_text},   # from the Qoder agent.message event
+        },
+    ),
+    conversation=msg.conversation,          # echoed, never built
+)
+if not result.success:
+    logger.error("Send failed: %s (%s)", result.error_code, result.error_content)
 ```
 
-**Diagram sources**
-- [B3Networks Qoder Integration Architecture.html:1-200](file://B3Networks Qoder Integration Architecture.html#L1-L200)
+`SendMessageResult` fields: `success`, `response_content` (provider response), `error_code` (a `MessageErrorCode`), `error_content` (human-readable detail). Operational send failures are **returned, not raised** — always check `result.success`.
 
 **Section sources**
-- [B3Networks Qoder Integration Architecture.html:1-200](file://B3Networks Qoder Integration Architecture.html#L1-L200)
+- [AgentDuet SDK 1.1.0b13 README — Reply to a WhatsApp message, SendMessageResult](https://pypi.org/project/agentduet/1.1.0b13/)
 
-### Response Delivery Mechanisms
-- WhatsApp:
-  - Sends replies via the WhatsApp provider API.
-  - Supports text, templates, and media attachments as applicable.
-- SMS:
-  - Sends replies via SMPP or HTTP endpoint.
-  - Handles concatenation and character limits per carrier constraints.
+## Idempotency and Retry
 
-```mermaid
-sequenceDiagram
-participant TR as "Transformer"
-participant WA as "WhatsApp Delivery"
-participant SM as "SMS Delivery"
-TR->>WA : "WhatsApp response payload"
-TR->>SM : "SMS response payload"
-WA-->>TR : "Delivery acknowledgement"
-SM-->>TR : "Delivery acknowledgement"
-```
+The SDK does not auto-retry outbound sends; delivery is at-least-once and retry is the application's responsibility:
 
-**Diagram sources**
-- [B3Networks Qoder Integration Architecture.html:1-200](file://B3Networks Qoder Integration Architecture.html#L1-L200)
+- Pass a stable `client_msg_id` and **reuse the same value** on every re-send of one logical message. The server dedups by it: a completed send replays its original result (no duplicate); an interrupted send re-POSTs. Omit it and the SDK mints one.
+- On `SEND_IN_PROGRESS`, back off and retry with the same `client_msg_id`.
+- On `TransportError` (connection lost mid-send), retry after the connection re-establishes, again with the same `client_msg_id`.
+- A re-send after an ambiguous failure may duplicate downstream — size retries accordingly.
+
+On the Qoder side, the Forward Client applies the architecture's retry policy independently: 429/5xx retried at 1/2/4 s up to 3 times, reusing the same `Idempotency-Key` on write requests.
 
 **Section sources**
-- [B3Networks Qoder Integration Architecture.html:1-200](file://B3Networks Qoder Integration Architecture.html#L1-L200)
+- [AgentDuet SDK 1.1.0b13 README — Outbound retry (application-owned)](https://pypi.org/project/agentduet/1.1.0b13/)
+- [B3Networks Qoder Integration Architecture.html — Integration Practices](file://B3Networks%20Qoder%20Integration%20Architecture.html)
 
-### AgentDuet SDK Integration
-- Parsing and Validation:
-  - Validates incoming payloads against channel schemas.
-  - Enforces required fields and data types.
-- Error Mapping:
-  - Translates provider errors into standardized error codes.
-  - Attaches diagnostic context for observability.
-- Sending Responses:
-  - Provides typed senders for WhatsApp and SMS.
-  - Abstracts transport differences behind a common interface.
+## Error Handling
 
-```mermaid
-classDiagram
-class AgentDuetSDK {
-+parse(payload) ParsedMessage
-+validate(message) ValidationResult
-+mapError(providerError) StandardError
-+sendWhatsApp(response) DeliveryResult
-+sendSMS(response) DeliveryResult
-}
-class ChannelIngestion {
-+handleInbound() void
-}
-class DeliveryLayer {
-+deliver(channel, payload) void
-}
-ChannelIngestion --> AgentDuetSDK : "uses"
-DeliveryLayer --> AgentDuetSDK : "uses"
-```
+In-scope `MessageErrorCode` values on a falsy `SendMessageResult`:
 
-**Diagram sources**
-- [B3Networks Qoder Integration Architecture.html:1-200](file://B3Networks Qoder Integration Architecture.html#L1-L200)
+| Code | Meaning | Backend Server action |
+|---|---|---|
+| `QUOTA_EXCEEDED` | Connector session cap full | Back off; reuse an existing session instead of minting new ids |
+| `SESSION_BUSY` | Session bound to another live connection | Serialize per-session work |
+| `SESSION_NOT_FOUND` / `SESSION_CLOSED` | Session evicted/closed | Normally transparently re-opened by the SDK; re-send if surfaced |
+| `SESSION_ALREADY_EXISTS` | Id collision | Choose a fresh session id |
+| `SUBSCRIBER_MISMATCH` | Wrong subscriber for the session | Fix mapping; open the session for `msg.subscriber_id` |
+| `PARTICIPANTS_FULL` | Session at participant capacity | Open a new session |
+| `INVALID_REQUEST` | Payload format invalid | Fix the WhatsApp payload structure |
+| `REMOTE_ERROR` | Meta/WhatsApp rejected the message | Inspect `error_content`; not blindly retryable |
+| `SEND_IN_PROGRESS` | Same `client_msg_id` in flight | Back off, re-send same id |
+| `OUTBOUND_MSG_OVERFLOW` | Server outbound queue full | Back off, re-send |
+| `SERVER_DRAINING` | Node shutting down | Reconnect, re-send |
+| `UNKNOWN` | Unrecognized code | Log and alert |
+
+Exceptions (as opposed to result codes): `TransportError` for a lost manager link, `AuthenticationError` for credential problems, `ChannelNotConfiguredError` when WhatsApp is not configured on the server, `MessageError` for an unsupported message type. `RequestTimeoutError` is deliberately **not** a `TransportError` subclass. DDUET-only codes (`SESSION_EXPIRED`, `FORBIDDEN`, `AMBIGUOUS_BA`) are out of scope.
 
 **Section sources**
-- [B3Networks Qoder Integration Architecture.html:1-200](file://B3Networks Qoder Integration Architecture.html#L1-L200)
+- [AgentDuet SDK 1.1.0b13 README — Error Handling, Message errors](https://pypi.org/project/agentduet/1.1.0b13/)
 
-### Message Lifecycle: Receipt to Delivery
-- Receipt:
-  - Ingestion layer receives messages from providers.
-  - Performs initial validation and normalization.
-- Processing:
-  - Router selects the appropriate handler.
-  - Transformer converts to AI agent format.
-  - AI agent executes business logic.
-- Delivery:
-  - Transformer maps response to channel format.
-  - Delivery layer sends replies and records status.
+## Agent-Initiated Outreach
 
-```mermaid
-stateDiagram-v2
-[*] --> Received
-Received --> Validated : "parse + validate"
-Validated --> Routed : "routing decision"
-Routed --> Transforming : "format conversion"
-Transforming --> Processing : "AI agent call"
-Processing --> Delivering : "response mapped"
-Delivering --> Delivered : "acknowledgement"
-Delivering --> Failed : "delivery error"
-Failed --> RetryQueue : "retry policy"
-RetryQueue --> Delivering : "retry attempt"
-RetryQueue --> DeadLetter : "exhausted retries"
-Delivered --> [*]
-DeadLetter --> [*]
-```
+For proactive messages the flow reverses: the Qoder agent calls a `type: custom` tool declared in the Template (e.g. `send_whatsapp_message`), the Session pauses at `requires_action`, and the Backend Server's Tool Handler:
 
-**Diagram sources**
-- [B3Networks Qoder Integration Architecture.html:1-200](file://B3Networks Qoder Integration Architecture.html#L1-L200)
+1. Opens an AgentDuet session for the business subscriber: `await sm.open_session(new_session_id(), subscriber_id)`.
+2. Sends the message with `session.send_message(SendWAMessage(...))` — a fresh `conversation` is not constructed; the server derives it per recipient.
+3. Posts `user.custom_tool_result` keyed by the tool-call event ID so the business action runs exactly once.
+
+WhatsApp business-initiated messaging rules (approved templates outside the 24-hour customer service window) are enforced by Meta and surface as `REMOTE_ERROR`; the Tool Handler should map these to actionable tool results.
 
 **Section sources**
-- [B3Networks Qoder Integration Architecture.html:1-200](file://B3Networks Qoder Integration Architecture.html#L1-L200)
+- [B3Networks Qoder Integration Architecture.html — Channel Patterns, Tool Integration](file://B3Networks%20Qoder%20Integration%20Architecture.html)
+- [Qoder Cloud Agents — Tools (custom client-side tools)](https://docs.qoder.com/cloud-agents/tools)
 
-### Retry Mechanisms and Failure Handling
-- Retry Policy:
-  - Configurable backoff strategy for transient failures.
-  - Maximum retry attempts and dead-letter routing.
-- Failure Handling:
-  - Categorization of errors (transient vs permanent).
-  - Logging and metrics collection for observability.
-- Compensation:
-  - Idempotency keys to prevent duplicate deliveries.
-  - Status reconciliation with providers when needed.
+## Performance and Ordering
 
-```mermaid
-flowchart TD
-Err["Error occurred"] --> Classify{"Transient or Permanent?"}
-Classify --> |Transient| Retry["Retry with backoff"]
-Classify --> |Permanent| FailPath["Fail fast and log"]
-Retry --> MaxRetries{"Max retries reached?"}
-MaxRetries --> |No| Retry
-MaxRetries --> |Yes| DeadLetter["Move to dead letter"]
-FailPath --> End(["End"])
-DeadLetter --> End
-```
-
-**Diagram sources**
-- [B3Networks Qoder Integration Architecture.html:1-200](file://B3Networks Qoder Integration Architecture.html#L1-L200)
+- **Inbound dedup**: dedup on `IncomingMessage.id`; delivery is at-least-once and can repeat after reconnects.
+- **No per-session ordering guarantee**: notifications arrive concurrently and out of order (connector-wide competing-consumer). Correlate by `(subscriber_id, from_address)`.
+- **Serial queue per Qoder Session**: while a Session processes a turn, a new `user.message` returns 409 — the Backend Server queues per Session and sends the next message after `session.status_idle`.
+- **Session slot economy**: each new AgentDuet session id holds a concurrency slot until it idles out (~60 s); reuse `msg.session_id` rather than minting a new id per message.
+- **Concurrency**: each notification handler runs in its own asyncio task; keep handlers non-blocking and put slow work behind the Forward Client's queue.
 
 **Section sources**
-- [B3Networks Qoder Integration Architecture.html:1-200](file://B3Networks Qoder Integration Architecture.html#L1-L200)
-
-### Practical Examples and Configuration Options
-- Message Formats:
-  - WhatsApp inbound/outbound structures include sender, receiver, timestamp, and optional media references.
-  - SMS inbound/outbound structures include source/destination numbers, text body, and encoding info.
-- API Calls:
-  - Ingestion endpoints accept provider webhooks or SMPP deliver_sm events.
-  - Delivery endpoints invoke provider APIs to send replies.
-- Configuration Options:
-  - Channel credentials and endpoints.
-  - Routing rules by channel, region, or tenant.
-  - Retry policies, timeouts, and logging levels.
-
-Note: For exact field names and values, refer to the architecture document’s examples and configuration sections.
-
-**Section sources**
-- [B3Networks Qoder Integration Architecture.html:1-200](file://B3Networks Qoder Integration Architecture.html#L1-L200)
-
-## Dependency Analysis
-High-level dependencies among components:
-
-```mermaid
-graph LR
-WA["WhatsApp Provider"] --> IN["Ingestion Layer"]
-SM["SMS Provider"] --> IN
-IN --> RT["Message Router"]
-RT --> TR["Format Transformer"]
-TR --> AG["AI Agent"]
-TR --> DL["Delivery Layer"]
-DL --> WA
-DL --> SM
-```
-
-**Diagram sources**
-- [B3Networks Qoder Integration Architecture.html:1-200](file://B3Networks Qoder Integration Architecture.html#L1-L200)
-
-**Section sources**
-- [B3Networks Qoder Integration Architecture.html:1-200](file://B3Networks Qoder Integration Architecture.html#L1-L200)
-
-## Performance Considerations
-- Throughput:
-  - Scale ingestion and delivery layers horizontally.
-  - Use asynchronous processing for AI agent calls where possible.
-- Latency:
-  - Minimize transformations and avoid unnecessary serialization.
-  - Cache static routing rules and channel capabilities.
-- Reliability:
-  - Implement idempotent operations to handle retries safely.
-  - Monitor provider rate limits and adjust pacing accordingly.
-
-[No sources needed since this section provides general guidance]
-
-## Troubleshooting Guide
-- Common Issues:
-  - Invalid payloads: Validate early and return actionable errors.
-  - Routing misconfiguration: Verify channel and recipient mappings.
-  - Delivery failures: Inspect provider error codes and retry policies.
-- Diagnostics:
-  - Log correlation IDs across all components.
-  - Capture provider request/response envelopes for analysis.
-- Recovery:
-  - Reprocess failed messages from dead-letter stores.
-  - Reconcile delivery statuses with providers periodically.
-
-**Section sources**
-- [B3Networks Qoder Integration Architecture.html:1-200](file://B3Networks Qoder Integration Architecture.html#L1-L200)
-
-## Conclusion
-This document outlined the end-to-end handling of text messages across WhatsApp and SMS channels, including routing, transformation, AI agent integration, and delivery. By following the described patterns and leveraging the AgentDuet SDK, teams can implement robust, scalable messaging pipelines with clear error handling and observability.
-
-[No sources needed since this section summarizes without analyzing specific files]
+- [AgentDuet SDK 1.1.0b13 README — Failure Modes and Delivery Semantics](https://pypi.org/project/agentduet/1.1.0b13/)
+- [B3Networks Qoder Integration Architecture.html — Integration Practices](file://B3Networks%20Qoder%20Integration%20Architecture.html)
