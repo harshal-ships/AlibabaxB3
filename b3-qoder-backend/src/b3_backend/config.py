@@ -1,0 +1,64 @@
+from functools import lru_cache
+from typing import Literal
+
+from pydantic import SecretStr, field_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
+
+    environment: Literal["local", "staging", "prod"] = "local"
+    log_level: str = "INFO"
+
+    database_url: str = "sqlite+aiosqlite:///./b3_backend.db"
+    secrets_backend: Literal["env", "aws"] = "env"
+
+    agentduet_api_key: SecretStr
+    agentduet_connector_uuid: str
+    agentduet_base_url: str | None = None
+    call_audio_sample_rate: Literal[8000, 16000, 24000] = 16000
+
+    qoder_sa_key: SecretStr | None = None
+    qoder_api_base_url: str = "https://api.qoder.com"
+    qoder_openapi_base_url: str = "https://openapi.qoder.sh"
+    qoder_environment_id: str | None = None
+    qoder_template_name: str = "b3-default"
+    qoder_model: str | None = None
+    sat_ttl_seconds: int = 43200
+    sat_refresh_skew_seconds: int = 60
+
+    admin_api_token: SecretStr
+    http_host: str = "0.0.0.0"
+    http_port: int = 8080
+    mcp_mount_path: str = "/mcp"
+
+    session_silence_window_seconds: int = 1800
+    dedup_processing_stale_seconds: int = 300
+
+    @field_validator("agentduet_connector_uuid")
+    @classmethod
+    def _connector_uuid_nonempty(cls, v: str) -> str:
+        if not v.strip():
+            raise ValueError("AGENTDUET_CONNECTOR_UUID must not be empty")
+        return v.strip()
+
+    @field_validator("admin_api_token")
+    @classmethod
+    def _admin_token_strong(cls, v: SecretStr) -> SecretStr:
+        if len(v.get_secret_value()) < 16:
+            raise ValueError("ADMIN_API_TOKEN must be set and >= 16 chars (no default token)")
+        return v
+
+    @field_validator("sat_ttl_seconds")
+    @classmethod
+    def _ttl_cap(cls, v: int) -> int:
+        if not 1 <= v <= 43200:
+            raise ValueError("SAT ttl_seconds must be 1..43200 (12h)")
+        return v
+
+
+@lru_cache
+def get_settings() -> Settings:
+    # Required fields are sourced from env/.env by pydantic-settings at runtime.
+    return Settings()  # pyright: ignore[reportCallIssue]
