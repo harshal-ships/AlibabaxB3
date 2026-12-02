@@ -32,6 +32,7 @@ from b3_backend.store.repos import CursorRepo, DedupRepo, MappingRepo, OutboxRep
 from b3_backend.telecom.adapter import TelecomAdapter
 from b3_backend.tokens.manager import SA_KEY_SECRET, TokenManager
 from b3_backend.tools.business import BusinessClient
+from b3_backend.voice.call_relay import VoiceCallService
 
 logger = logging.getLogger(__name__)
 
@@ -133,7 +134,8 @@ async def run(settings: Settings | None = None) -> None:
             business=business,
             outbox=OutboxRepo(sessions),
         )
-        telecom = TelecomAdapter(settings, turn=turn, dedup=dedup)
+        voice = VoiceCallService(admin, forward, settings, tokens.identity_sat)
+        telecom = TelecomAdapter(settings, turn=turn, dedup=dedup, voice=voice)
 
         async def _serve_http() -> None:
             try:

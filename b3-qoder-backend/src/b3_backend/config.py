@@ -19,6 +19,7 @@ class Settings(BaseSettings):
     agentduet_base_url: str | None = None
     call_audio_sample_rate: Literal[8000, 16000, 24000] = 16000
     wa_api_version: str = "v23.0"
+    qoder_realtime_voice: str | None = None
 
     qoder_sa_key: SecretStr | None = None
     qoder_api_base_url: str = "https://api.qoder.com"

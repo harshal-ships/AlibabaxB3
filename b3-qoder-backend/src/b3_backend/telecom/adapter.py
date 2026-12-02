@@ -1,4 +1,4 @@
-"""AgentDuet edge: WA inbound dispatch + reply delivery (M2).
+"""AgentDuet edge: WA inbound dispatch + reply delivery (M2), TELCO voice (M4).
 
 Verified against agentduet 1.1.0b13:
 - on_incoming_message handlers are drained by a SINGLE FIFO worker: a slow
@@ -13,6 +13,10 @@ Verified against agentduet 1.1.0b13:
   across re-sends so the server dedups.
 - Retryable sends: OutboundOverflowError / RequestTimeoutError exceptions and
   SendMessageResult failures with OUTBOUND_MSG_OVERFLOW -> backoff, same key.
+- on_incoming_call: the SDK already detaches a task per notification (no bus
+  blocking); we dispatch into the shared TaskGroup for unified shutdown.
+  session.process_call(noti) claims the call; the relay answers it and runs
+  inside session.keep_alive(). Scope: TELCO only.
 """
 
 import asyncio
@@ -20,6 +24,7 @@ import logging
 
 from agentduet import (
     CallAudioConfig,
+    IncomingCallNotification,
     IncomingMessage,
     MessageErrorCode,
     Network,
@@ -35,6 +40,7 @@ from agentduet import (
 from b3_backend.config import Settings
 from b3_backend.forward.turn import TurnService
 from b3_backend.store.repos import DedupRepo
+from b3_backend.voice.call_relay import VoiceCallService
 
 logger = logging.getLogger(__name__)
 
@@ -64,6 +70,7 @@ class TelecomAdapter:
         *,
         turn: TurnService | None = None,
         dedup: DedupRepo | None = None,
+        voice: VoiceCallService | None = None,
         send_retry_delays: tuple[float, ...] = (1.0, 2.0, 4.0),
     ) -> None:
         self._settings = settings
@@ -76,6 +83,7 @@ class TelecomAdapter:
         self._sm: SessionManager | None = None
         self._turn = turn
         self._dedup = dedup
+        self._voice = voice
         self._send_retry_delays = send_retry_delays
         # One lock per conversation: turns of one user stay serial (Forward
         # 409 while processing), different users run concurrently.
@@ -93,21 +101,51 @@ class TelecomAdapter:
             await self._sm.disconnect()
 
     def register_handlers(self, sm: SessionManager, tg: asyncio.TaskGroup) -> None:
-        # M4: @sm.on_incoming_call -> process_call(noti) within 10s -> voice relay
-        if self._turn is None or self._dedup is None:
-            logger.warning("telecom handlers not wired (no TurnService); inbound events ignored")
+        if self._dedup is None or (self._turn is None and self._voice is None):
+            logger.warning("telecom handlers not wired (no TurnService/VoiceCallService)")
             return
 
-        @sm.on_incoming_message
-        async def on_message(msg: IncomingMessage) -> None:
-            # The SDK drains handlers on one FIFO worker: dispatch and return
-            # immediately so a slow turn never blocks other conversations.
-            if msg.network is not Network.WA:
-                logger.info("ignoring non-WA message %s (%s)", msg.id, msg.network)
-                return
-            key = msg.conversation or f"{msg.subscriber_id}:{msg.from_address.value}"
-            lock = self._locks.setdefault(key, asyncio.Lock())
-            tg.create_task(self._handle_wa(sm, msg, key, lock), name=f"wa-{msg.id}")
+        if self._turn is not None:
+
+            @sm.on_incoming_message
+            async def on_message(msg: IncomingMessage) -> None:
+                # The SDK drains handlers on one FIFO worker: dispatch and return
+                # immediately so a slow turn never blocks other conversations.
+                if msg.network is not Network.WA:
+                    logger.info("ignoring non-WA message %s (%s)", msg.id, msg.network)
+                    return
+                key = msg.conversation or f"{msg.subscriber_id}:{msg.from_address.value}"
+                lock = self._locks.setdefault(key, asyncio.Lock())
+                tg.create_task(self._handle_wa(sm, msg, key, lock), name=f"wa-{msg.id}")
+
+        if self._voice is not None:
+
+            @sm.on_incoming_call
+            async def on_call(noti: IncomingCallNotification) -> None:
+                # TELCO voice only (scope rule): DDUET/WA call legs are ignored.
+                if noti.network is not Network.TELCO:
+                    logger.info("ignoring non-TELCO call %s (%s)", noti.call_id, noti.network)
+                    return
+                tg.create_task(self._handle_call(sm, noti), name=f"call-{noti.call_id}")
+
+    async def _handle_call(self, sm: SessionManager, noti: IncomingCallNotification) -> None:
+        assert self._voice is not None and self._dedup is not None
+        if not await self._dedup.claim("telco_call", noti.call_id):
+            return  # redelivery of a handled (or in-flight) call notification
+        try:
+            # Claim the call promptly: pending notifications expire server-side.
+            session = await sm.open_session(
+                noti.session_id or new_session_id(),
+                noti.subscriber_id,
+                participant=noti.from_address,
+            )
+            call = await session.process_call(noti)
+            async with session.keep_alive():
+                await self._voice.run_call(call, external_id=noti.from_address.value)
+        except Exception:
+            await self._dedup.release("telco_call", noti.call_id)
+            raise
+        await self._dedup.mark_done("telco_call", noti.call_id)
 
     async def _handle_wa(
         self, sm: SessionManager, msg: IncomingMessage, conversation: str, lock: asyncio.Lock

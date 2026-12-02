@@ -69,3 +69,57 @@ def test_retryable_send_errors_exist():
     assert issubclass(agentduet.RequestTimeoutError, agentduet.AgentDuetError)
     # Timeout is NOT a TransportError subclass: the adapter catches it explicitly.
     assert not issubclass(agentduet.RequestTimeoutError, agentduet.TransportError)
+
+
+# --- M4: TELCO call surface the voice relay relies on ---
+
+
+def test_incoming_call_notification_shape():
+    from agentduet import IncomingCallNotification
+
+    fields = {f.name for f in dataclasses.fields(IncomingCallNotification)}
+    assert {
+        "call_id",
+        "subscriber_id",
+        "from_address",
+        "to_address",
+        "session_id",
+        "conversation",
+    } <= fields
+    assert isinstance(IncomingCallNotification.network, property)
+
+
+def test_process_call_and_call_media_surface():
+    from agentduet import Call, CallParty, Session
+
+    assert "noti" in inspect.signature(Session.process_call).parameters
+    for name in ("answer", "send_audio", "clear_send_audio_buffer", "close"):
+        assert inspect.iscoroutinefunction(getattr(Call, name)), name
+    # on_hangup is sync decorator sugar; audio_stream is a plain method
+    # returning an async iterator (lazy bind, order-independent).
+    assert callable(Call.on_hangup)
+    assert not inspect.iscoroutinefunction(CallParty.audio_stream)
+
+
+def test_call_audio_config_rates_and_errors():
+    import agentduet
+    from agentduet import CallAudioConfig
+
+    for rate in (8000, 16000, 24000):
+        assert CallAudioConfig(sample_rate=rate).sample_rate == rate
+    try:
+        CallAudioConfig(sample_rate=44100)  # pyright: ignore[reportArgumentType]
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("CallAudioConfig must reject non-telephony rates")
+    assert issubclass(agentduet.CallClosedError, agentduet.CallError)
+    assert hasattr(agentduet, "BufferFullError")
+
+
+def test_answer_and_close_return_command_result_not_raise():
+    from agentduet.call import CommandResult
+
+    assert hasattr(CommandResult, "__bool__")
+    assert not bool(CommandResult(success=False))
+    assert bool(CommandResult(success=True))

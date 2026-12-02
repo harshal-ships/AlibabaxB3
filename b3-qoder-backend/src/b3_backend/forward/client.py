@@ -191,6 +191,33 @@ class ForwardClient:
             return resp.json()["id"]
         raise self._error(resp, "upload_file")
 
+    async def create_realtime_conversation(
+        self,
+        identity_id: str,
+        template_id: str,
+        *,
+        voice: str | None = None,
+        idempotency_key: str,
+    ) -> str:
+        """§11 (Beta): POST /realtime/conversations -> conv_… (status ready).
+
+        Same Template + Identity as the messaging channel; one conversation
+        per call. The WebSocket leg lives in forward/realtime.py.
+        """
+        body: dict[str, Any] = {"identity_id": identity_id, "template_id": template_id}
+        if voice is not None:
+            body["config"] = {"audio": {"output": {"voice": voice}}}
+        resp = await self._request(
+            "POST",
+            "/realtime/conversations",
+            identity_id,
+            json=body,
+            idempotency_key=idempotency_key,
+        )
+        if resp.status_code in (200, 201):
+            return resp.json()["id"]
+        raise self._error(resp, "create_realtime_conversation")
+
     async def submit_event(
         self,
         identity_id: str,
