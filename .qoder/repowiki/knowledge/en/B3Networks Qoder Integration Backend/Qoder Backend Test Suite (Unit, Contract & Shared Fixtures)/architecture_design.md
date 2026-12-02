@@ -1,0 +1,5 @@
+Tests are organized into two pytest lanes under `tests/`:
+- `unit/` — pure unit tests using an in-memory `sqlite+aiosqlite` engine created in `conftest.py`, with `Base.metadata.create_all` applied per test. Shared fixtures (`settings`, `engine`, `db_session`, `session_maker`) provide a `Settings` object pointing at the in-memory DB and async SQLAlchemy sessions.
+- `contract/` — integration tests marked `pytest.mark.contract` that hit live Qoder APIs via `httpx.AsyncClient`; they are skipped unless `RUN_CONTRACT=1` is set, enforced by `pytest_collection_modifyitems` in `conftest.py`. A parallel `chaos` lane marker exists but no chaos tests are present yet.
+
+Cross-cutting helpers: `DictSecrets` and `FakeTokens` (defined in `tests/unit/test_token_manager.py` and imported by other unit files) replace `EnvSecretsProvider` and `TokenManager` so network calls go through `respx.mock`. Tests construct `AdminClient`, `ForwardClient`, `SseConsumer`, and `TokenManager` directly with these fakes and zero-delay retry tuples to make timing deterministic. Settings are reloaded per test by calling `get_settings.cache_clear()` after monkeypatching env vars.

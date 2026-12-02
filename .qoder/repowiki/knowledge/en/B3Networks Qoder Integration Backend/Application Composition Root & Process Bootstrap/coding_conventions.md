@@ -1,0 +1,4 @@
+- Shared mutable state across background tasks is coordinated through `asyncio.Event` (`stop`) rather than flags, with signal handlers setting the event instead of raising.
+- Long-lived resources (httpx client, database engine, sessionmaker) are created once in `run()` and passed down into clients/repos, keeping dependency wiring centralized.
+- Optional external integrations (MCP business API, BusinessClient) are gated on a settings flag and constructed inline before being wired into `TurnService` / `build_mcp_app`.
+- Sensitive values are modeled as `SecretStr` on `Settings` and accessed via `.get_secret_value()` only at the boundary where they are consumed.

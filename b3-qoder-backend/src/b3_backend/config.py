@@ -10,6 +10,7 @@ class Settings(BaseSettings):
 
     environment: Literal["local", "staging", "prod"] = "local"
     log_level: str = "INFO"
+    log_format: Literal["json", "console"] = "json"
 
     database_url: str = "sqlite+aiosqlite:///./b3_backend.db"
     secrets_backend: Literal["env", "aws"] = "env"
@@ -50,6 +51,10 @@ class Settings(BaseSettings):
     dedup_processing_stale_seconds: int = 300
     forward_turn_timeout_seconds: int = 300
 
+    # §08 hourly usage reconciliation (Asia/Shanghai windows, admin SAT).
+    usage_reconcile_enabled: bool = True
+    usage_reconcile_catchup_hours: int = 24
+
     @field_validator("agentduet_connector_uuid")
     @classmethod
     def _connector_uuid_nonempty(cls, v: str) -> str:
@@ -69,6 +74,13 @@ class Settings(BaseSettings):
     def _ttl_cap(cls, v: int) -> int:
         if not 1 <= v <= 43200:
             raise ValueError("SAT ttl_seconds must be 1..43200 (12h)")
+        return v
+
+    @field_validator("usage_reconcile_catchup_hours")
+    @classmethod
+    def _catchup_cap(cls, v: int) -> int:
+        if not 1 <= v <= 744:
+            raise ValueError("USAGE_RECONCILE_CATCHUP_HOURS must be 1..744 (API window cap)")
         return v
 
 

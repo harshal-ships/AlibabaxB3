@@ -1,0 +1,1 @@
+SQLAlchemy 2.x async API (`AsyncEngine`, `async_sessionmaker`, `DeclarativeBase` with `Mapped`/`mapped_column`), Alembic for migrations, and dialect-specific insert helpers from `sqlalchemy.dialects.postgresql` and `sqlalchemy.dialects.sqlite` to produce portable `ON CONFLICT DO NOTHING` statements.

@@ -1,0 +1,3 @@
+- Credential resolution goes through `TokenRegistry.resolve` using `hmac.compare_digest` rather than direct string equality, and returns a frozen `CallerScope` dataclass distinguishing `workspace` vs `identity` kinds.
+- Each MCP tool wraps its business call in try/except blocks that convert `BusinessError` and `PermissionDeniedError` into MCP `ToolError` before returning results.
+- Effective customer resolution is centralized in `_scoped_customer`, which enforces identity binding via `get_access_token().claims["external_id"]` and rejects missing/mismatched `customer_id` arguments based on the authenticated scope.

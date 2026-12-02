@@ -1,0 +1,5 @@
+- Repository methods open a transaction explicitly via `async with self._sessions() as session, session.begin():`, ensuring every write path is wrapped in a unit-of-work boundary.
+- Upsert operations go through the shared `_insert_ignore(session, Model, values, index_elements)` helper, which selects the dialect-specific insert class at runtime based on `session.sync_session.get_bind().dialect.name`.
+- Timestamp columns use a local `_utcnow()` helper returning `datetime.now(UTC)` and are declared with `DateTime(timezone=True)`, while naive datetimes returned by SQLite are normalized via `_as_utc` before being exposed to callers.
+- Models derive from the module-local `Base(DeclarativeBase)` and declare primary keys, foreign keys, indexes, and check constraints inline via `__table_args__` and `mapped_column` arguments rather than declarative mixins.
+- Migration scripts in `migrations/versions/` are hand-authored `op.create_table` / `op.create_index` blocks that mirror the corresponding `models.py` definitions, including matching `postgresql_where` / `sqlite_where` partial-index predicates.

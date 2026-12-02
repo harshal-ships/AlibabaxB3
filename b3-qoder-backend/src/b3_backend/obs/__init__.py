@@ -1,0 +1,1 @@
+"""Observability: structlog correlation, Prometheus metrics, probes (M5)."""

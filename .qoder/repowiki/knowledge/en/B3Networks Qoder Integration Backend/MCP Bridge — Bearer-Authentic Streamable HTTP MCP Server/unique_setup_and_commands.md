@@ -1,0 +1,1 @@
+Standalone mode requires env var `B3_BUSINESS_API_BASE_URL` (raises `SystemExit` otherwise). Run via `python -m b3_backend.mcp_bridge`; when mounted inside the main app, the parent must invoke `server.session_manager.run()` in its lifespan because Starlette `Mount` does not run the sub-app lifespan.

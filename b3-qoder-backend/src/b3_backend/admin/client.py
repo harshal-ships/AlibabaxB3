@@ -137,3 +137,130 @@ class AdminClient:
             if item.get("external_id") == external_id and item.get("id"):
                 return item["id"]
         return None
+
+    # -- Identity lifecycle (M5, verified against official Forward docs) ------
+    # No Idempotency-Key on these: a fixed key would replay a stale response
+    # across enable->disable cycles; the operations are naturally idempotent.
+
+    async def _identity_op(self, identity_id: str, op: str) -> dict:
+        resp = await self._request("POST", f"/identities/{identity_id}/{op}")
+        if resp.status_code != 200:
+            raise AdminError(f"{op}_identity({identity_id}) failed: HTTP {resp.status_code}")
+        return resp.json()
+
+    async def disable_identity(self, identity_id: str) -> dict:
+        """POST /identities/{id}/disable -> {id, enabled: false}. New executions
+        return 409 identity_disabled; accepted executions complete normally."""
+        return await self._identity_op(identity_id, "disable")
+
+    async def enable_identity(self, identity_id: str) -> dict:
+        """POST /identities/{id}/enable -> {id, enabled: true}."""
+        return await self._identity_op(identity_id, "enable")
+
+    async def clear_identity(self, identity_id: str, *, reason: str | None = None) -> dict:
+        """POST /identities/{id}/clear: Configs/Sessions/Vaults archived, files
+        deleted; the Identity itself remains and can create new sessions."""
+        resp = await self._request(
+            "POST",
+            f"/identities/{identity_id}/clear",
+            json={"reason": reason} if reason is not None else None,
+        )
+        if resp.status_code != 200:
+            raise AdminError(f"clear_identity({identity_id}) failed: HTTP {resp.status_code}")
+        return resp.json()
+
+    async def delete_identity(self, identity_id: str) -> dict:
+        """DELETE /identities/{id} -> {id, deleted: true}. No new sessions;
+        historical sessions, events and audit records remain."""
+        resp = await self._request("DELETE", f"/identities/{identity_id}")
+        if resp.status_code != 200:
+            raise AdminError(f"delete_identity({identity_id}) failed: HTTP {resp.status_code}")
+        return resp.json()
+
+    async def upsert_identity_config(
+        self,
+        identity_id: str,
+        template_id: str,
+        identity_config: dict,
+        *,
+        name: str | None = None,
+        metadata: dict | None = None,
+    ) -> dict:
+        """POST /identities/{id}/templates/{tid}/config (201 create / 200 update).
+        Omitted fields keep their value; null restores Template inheritance.
+        No fixed Idempotency-Key: successive updates carry different bodies."""
+        body: dict[str, Any] = {"identity_config": identity_config}
+        if name is not None:
+            body["name"] = name
+        if metadata is not None:
+            body["metadata"] = metadata
+        resp = await self._request(
+            "POST", f"/identities/{identity_id}/templates/{template_id}/config", json=body
+        )
+        if resp.status_code not in (200, 201):
+            raise AdminError(f"upsert_identity_config({identity_id}) failed: HTTP {resp.status_code}")
+        return resp.json()
+
+    # -- Usage (M5, verified: whole-hour Asia/Shanghai windows, admin SAT) ----
+
+    async def _usage_pages(
+        self,
+        path: str,
+        start_at: str,
+        end_at: str,
+        *,
+        identity_ids: list[str] | None = None,
+        template_ids: list[str] | None = None,
+    ) -> list[dict]:
+        # start_at/end_at: YYYY-MM-DDTHH:00:00 Beijing time, [start, end),
+        # <= 744h. Filters are comma-separated (never JSON arrays). Pages:
+        # limit<=100, after_id = previous last_id while has_more.
+        params: dict[str, Any] = {"start_at": start_at, "end_at": end_at, "limit": 100}
+        if identity_ids:
+            params["identity_ids"] = ",".join(identity_ids)
+        if template_ids:
+            params["template_ids"] = ",".join(template_ids)
+        rows: list[dict] = []
+        while True:
+            resp = await self._request("GET", path, params=params)
+            if resp.status_code != 200:
+                raise AdminError(f"GET {path} failed: HTTP {resp.status_code}")
+            body = resp.json()
+            rows.extend(_extract_items(body))
+            if not body.get("has_more") or not body.get("last_id"):
+                return rows
+            params["after_id"] = body["last_id"]
+
+    async def list_identity_usage(
+        self,
+        start_at: str,
+        end_at: str,
+        *,
+        identity_ids: list[str] | None = None,
+        template_ids: list[str] | None = None,
+    ) -> list[dict]:
+        """GET /usage/identities: identity_id, session_count, active_seconds,
+        credits (floored to 2 decimals server-side)."""
+        return await self._usage_pages(
+            "/usage/identities", start_at, end_at, identity_ids=identity_ids, template_ids=template_ids
+        )
+
+    async def list_template_usage(
+        self,
+        start_at: str,
+        end_at: str,
+        *,
+        identity_ids: list[str] | None = None,
+        template_ids: list[str] | None = None,
+    ) -> list[dict]:
+        """GET /usage/templates: adds active_identities per Template row."""
+        return await self._usage_pages(
+            "/usage/templates", start_at, end_at, identity_ids=identity_ids, template_ids=template_ids
+        )
+
+    async def identity_stats(self) -> dict:
+        """GET /identities/stats: account-level current values (§08)."""
+        resp = await self._request("GET", "/identities/stats")
+        if resp.status_code != 200:
+            raise AdminError(f"identity_stats failed: HTTP {resp.status_code}")
+        return resp.json()

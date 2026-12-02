@@ -24,6 +24,7 @@ import contextlib
 import logging
 from uuid import uuid4
 
+import structlog
 from agentduet import BufferFullError, Call, CallClosedError
 from websockets.exceptions import ConnectionClosed
 
@@ -31,6 +32,7 @@ from b3_backend.admin.client import AdminClient
 from b3_backend.config import Settings
 from b3_backend.forward.client import ForwardClient, ForwardError
 from b3_backend.forward.realtime import RealtimeConnection, RealtimeError, connect_realtime
+from b3_backend.obs.metrics import VOICE_CALLS
 from b3_backend.voice.resample import PcmResampler
 
 logger = logging.getLogger(__name__)
@@ -72,6 +74,17 @@ class VoiceCallService:
 
     async def run_call(self, call: Call, *, external_id: str) -> None:
         """Relay one answered call until hangup; always closes the call."""
+        with structlog.contextvars.bound_contextvars(call_id=call.id, external_id=external_id):
+            try:
+                await self._run_call(call, external_id=external_id)
+            except Exception:
+                VOICE_CALLS.labels("error").inc()
+                raise
+            finally:
+                structlog.contextvars.unbind_contextvars("identity_id")
+            VOICE_CALLS.labels("completed").inc()
+
+    async def _run_call(self, call: Call, *, external_id: str) -> None:
         identity_id = await self._admin.ensure_identity(external_id)
         template_id = await self._template()
         answered = await call.answer()
@@ -79,6 +92,7 @@ class VoiceCallService:
             logger.warning("call %s answer failed; closing", call.id)
             await call.close()
             return
+        structlog.contextvars.bind_contextvars(identity_id=identity_id)
         stop = asyncio.Event()
 
         @call.on_hangup

@@ -1,0 +1,8 @@
+schema_version: 1
+module_path: tests
+title: Qoder Backend Test Suite (Unit, Contract & Shared Fixtures)
+scope:
+    - b3-qoder-backend/tests/
+source_files: []
+depends_on: []
+related_to: []

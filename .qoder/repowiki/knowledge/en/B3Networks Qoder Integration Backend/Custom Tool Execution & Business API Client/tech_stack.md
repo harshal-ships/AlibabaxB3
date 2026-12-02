@@ -1,0 +1,1 @@
+Python async with `httpx.AsyncClient` for outbound HTTP; uses `dataclasses.frozen` for immutable `ToolContext`; integrates with the project's `OutboxRepo` for durable replay and `ForwardClient` for event submission.

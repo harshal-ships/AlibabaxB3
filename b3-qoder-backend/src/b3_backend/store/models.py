@@ -6,7 +6,6 @@ from sqlalchemy import (
     Boolean,
     CheckConstraint,
     DateTime,
-    ForeignKey,
     Index,
     Numeric,
     String,
@@ -29,6 +28,9 @@ class Identity(Base):
     external_id: Mapped[str] = mapped_column(String(255), primary_key=True)
     identity_id: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
     enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    # Soft delete: Forward keeps historical sessions/audit records; the local
+    # row stays for FK integrity but stops resolving (a new message re-creates).
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utcnow, onupdate=_utcnow
@@ -55,9 +57,9 @@ class Session(Base):
     )
 
     session_id: Mapped[str] = mapped_column(String(64), primary_key=True)
-    identity_id: Mapped[str] = mapped_column(
-        ForeignKey("identities.identity_id"), nullable=False
-    )
+    # No FK: identity rows are soft-deleted and re-created with a NEW Forward
+    # identity_id; historical sessions must keep pointing at the old id.
+    identity_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
     conversation: Mapped[str] = mapped_column(String(255), nullable=False)
     archived: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     last_turn_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)

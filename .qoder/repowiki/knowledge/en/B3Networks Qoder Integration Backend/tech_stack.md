@@ -1,0 +1,1 @@
+FastAPI + uvicorn as the web server, AgentDuet for WhatsApp/telecom channels, httpx/httpx-sse for Qoder forward communication, async SQLAlchemy + asyncpg/aiosqlite with Alembic migrations, Pydantic Settings for configuration, structlog for logging, and Prometheus client for metrics.

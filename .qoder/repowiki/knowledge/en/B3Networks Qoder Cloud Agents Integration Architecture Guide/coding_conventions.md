@@ -1,5 +1,0 @@
-- Each major topic is presented as a numbered `<section id="...">` with a monospaced section number label (e.g. `<span class="no">05</span>`) followed by an `<h2>` heading.
-- Architectural relationships are illustrated with inline SVG diagrams wrapped in `.figscroll`, each accompanied by a `<figcaption>` referencing the figure number.
-- APIs, identifiers, event types and field names are consistently marked up as inline `<code>` elements rather than prose.
-- State transitions, flows and comparisons are expressed as structured HTML tables with semantic classes (`t2`, `t3`, `t4`, `num`, `num3`) controlling column widths and numeric alignment.
-- The visual palette is centralized in CSS custom properties under `:root` (colors, fonts, z-index tokens) and extended via `@media (prefers-color-scheme: dark)` and `[data-theme="dark"]` blocks.

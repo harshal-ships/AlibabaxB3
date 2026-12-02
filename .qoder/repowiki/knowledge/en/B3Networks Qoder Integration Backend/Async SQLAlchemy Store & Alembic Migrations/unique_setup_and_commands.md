@@ -1,0 +1,1 @@
+Alembic migrations are driven by `env.py` rather than the default template: set `DATABASE_URL` in the environment before running `alembic upgrade head` (or `alembic downgrade`). The env overrides `sqlalchemy.url` from `os.environ["DATABASE_URL"]` and uses `async_engine_from_config` with `poolclass=NullPool` so Alembic runs without a connection pool.

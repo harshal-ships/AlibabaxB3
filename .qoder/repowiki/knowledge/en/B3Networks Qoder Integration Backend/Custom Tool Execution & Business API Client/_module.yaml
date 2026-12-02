@@ -1,0 +1,10 @@
+schema_version: 1
+module_path: business_tools
+title: Custom Tool Execution & Business API Client
+scope:
+    - b3-qoder-backend/src/b3_backend/tools/
+source_files: []
+depends_on: []
+related_to:
+    - path: forwarder
+    - path: mcp_bridge

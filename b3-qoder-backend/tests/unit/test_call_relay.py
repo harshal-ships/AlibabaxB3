@@ -18,6 +18,7 @@ from agentduet import BufferFullError, CallClosedError
 from websockets.asyncio.server import serve
 
 from b3_backend.forward.client import ForwardClient
+from b3_backend.obs.metrics import REGISTRY
 from b3_backend.voice.call_relay import VoiceCallService
 
 CALLER = "6581234567"
@@ -147,6 +148,9 @@ def _b64(pcm: bytes) -> str:
 async def test_happy_path_relay_resampling_and_graceful_close(settings):
     uplink_frames: list[dict] = []
     close_frames: list[dict] = []
+    completed_before = REGISTRY.get_sample_value(
+        "b3_voice_calls_total", {"outcome": "completed"}
+    ) or 0
 
     async def handler(ws):
         await ws.send(json.dumps({"type": "voice.ready"}))
@@ -211,6 +215,9 @@ async def test_happy_path_relay_resampling_and_graceful_close(settings):
     # Graceful §11 close handshake happened before the call was closed.
     assert len(close_frames) == 1
     assert close_frames[0]["request_id"].startswith("bye-call_1-")
+    assert REGISTRY.get_sample_value(
+        "b3_voice_calls_total", {"outcome": "completed"}
+    ) == completed_before + 1
 
 
 async def test_playback_interrupt_clears_send_buffer(settings):

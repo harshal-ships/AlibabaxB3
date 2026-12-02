@@ -1,0 +1,1 @@
+Run via `python -m b3_backend` or `b3-backend`; configuration is loaded from environment variables plus an optional `.env` file (UTF-8). Required fields include `AGENTDUET_CONNECTOR_UUID`, `ADMIN_API_TOKEN` (≥16 chars), and `AGENTDUET_API_KEY`.

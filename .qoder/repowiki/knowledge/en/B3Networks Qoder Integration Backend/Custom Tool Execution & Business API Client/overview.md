@@ -1,0 +1,1 @@
+Implements caller-scoped custom tool execution for M3 agents, dispatching lookup_order/search_kb/send_whatsapp_message through a scoped BusinessClient with durable outbox replay.

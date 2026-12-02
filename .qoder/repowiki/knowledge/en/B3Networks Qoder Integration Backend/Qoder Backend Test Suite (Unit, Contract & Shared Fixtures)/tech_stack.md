@@ -1,0 +1,1 @@
+pytest + pytest-asyncio, SQLAlchemy async engine with `aiosqlite` and `StaticPool`, httpx ASGI transport for Starlette apps, respx for mocking outbound HTTP, and the project's own `b3_backend.config.Settings` / `b3_backend.store.models.Base` for DB schema bootstrapping.

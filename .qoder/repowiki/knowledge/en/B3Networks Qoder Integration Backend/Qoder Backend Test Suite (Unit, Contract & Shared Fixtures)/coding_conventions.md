@@ -1,0 +1,5 @@
+- Test modules declare their lane via a module-level `pytestmark = pytest.mark.<lane>` (e.g. `contract`) and rely on `conftest.py`'s `pytest_collection_modifyitems` to skip non-unit lanes unless the corresponding `RUN_*` env var is set.
+- HTTP-dependent code is exercised through `respx.mock` with explicit URL constants (e.g. `EXCHANGE_URL`, `STREAM_URL`) and `side_effect` lists of `httpx.Response` objects to simulate retries, 401 refreshes, and 409 conflict resolution.
+- Async database access uses the shared `session_maker` fixture from `conftest.py` wrapped in `async with session_maker() as session:` blocks, with `expire_on_commit=False` to keep ORM state across assertions.
+- External secrets and tokens are swapped out via `DictSecrets` and `FakeTokens` helpers instead of touching real credentials, and `TokenManager` is constructed with `retry_delays=(0.0, 0.0, 0.0)` to eliminate flaky sleeps.
+- Environment-driven settings are refreshed per test by monkeypatching env vars and calling `get_settings.cache_clear()` before and after the test body.

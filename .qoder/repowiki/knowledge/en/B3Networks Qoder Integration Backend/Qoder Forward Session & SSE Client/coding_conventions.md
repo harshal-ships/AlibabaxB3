@@ -1,0 +1,5 @@
+- Every outbound request carries an `idempotency_key` argument and forwards it as the `Idempotency-Key` header, keyed by caller-supplied stable identifiers (e.g. `msg-{message_id}`, `confirm-{event_id}`, `sess-{conversation}-{uuid}`).
+- Server-side error responses are normalized through `ForwardClient._error` into typed subclasses of `ForwardError` carrying both `status_code` and a machine-readable `code`, rather than raising raw HTTP errors.
+- Event types are referenced exclusively via string constants in `events.py` (`AGENT_MESSAGE`, `SESSION_STATUS_IDLE`, `USER_TOOL_CONFIRMATION`, …) instead of inline literals across consumers.
+- Crash-safe processing follows the four-step sequence documented in `sse.py`: `DedupRepo.claim` → handler → `mark_done` → `CursorRepo.advance` with CAS, releasing the lease on exception so failed events are retried immediately.
+- Authentication refresh is centralized: 401 responses trigger `refresh_auth(identity_id)` which invalidates the cached Identity SAT via the injected `on_auth_error` callback, then reissues the token before retrying once.

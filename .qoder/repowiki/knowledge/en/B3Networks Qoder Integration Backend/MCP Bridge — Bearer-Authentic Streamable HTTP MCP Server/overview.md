@@ -1,0 +1,1 @@
+Exposes a single Streamable HTTP MCP service backed by BusinessClient tools, authenticated via Workspace or Identity Vault bearer tokens and scoped to the caller.

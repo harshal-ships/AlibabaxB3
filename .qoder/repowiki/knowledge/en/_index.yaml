@@ -1,15 +1,84 @@
 # 知识卡导出索引文件
 schema_version: 1
 locale: en-US
-branch: Q0DeR-MaG1C-BrAnCh-Fo2-NoN-GiT-Or-No-C0MmIt
+branch: main
 nodes_managed: true
-exported_at: "2026-12-01T02:58:32Z"
+exported_at: "2026-12-02T08:10:27Z"
 modules:
     "":
-        dir_name: B3Networks Qoder Cloud Agents Integration Architecture Guide
-        title: B3Networks Qoder Cloud Agents Integration Architecture Guide
+        dir_name: B3Networks Qoder Integration Backend
+        title: B3Networks Qoder Integration Backend
         scope:
+            - b3-qoder-backend/
+            - .gitignore
             - B3Networks Qoder Integration Architecture.html
+        source_files: []
+        children:
+            - app_core
+            - business_tools
+            - forwarder
+            - mcp_bridge
+            - store_and_migrations
+            - tests
+        depends_on: []
+        related_to: []
+    app_core:
+        dir_name: Application Composition Root & Process Bootstrap
+        title: Application Composition Root & Process Bootstrap
+        scope:
+            - b3-qoder-backend/src/b3_backend/app.py
+            - b3-qoder-backend/src/b3_backend/config.py
+            - b3-qoder-backend/src/b3_backend/__main__.py
+        source_files: []
+        children: []
+        depends_on: []
+        related_to: []
+    business_tools:
+        dir_name: Custom Tool Execution & Business API Client
+        title: Custom Tool Execution & Business API Client
+        scope:
+            - b3-qoder-backend/src/b3_backend/tools/
+        source_files: []
+        children: []
+        depends_on: []
+        related_to:
+            - path: forwarder
+            - path: mcp_bridge
+    forwarder:
+        dir_name: Qoder Forward Session & SSE Client
+        title: Qoder Forward Session & SSE Client
+        scope:
+            - b3-qoder-backend/src/b3_backend/forward/
+        source_files: []
+        children: []
+        depends_on: []
+        related_to:
+            - path: business_tools
+    mcp_bridge:
+        dir_name: MCP Bridge — Bearer-Authentic Streamable HTTP MCP Server
+        title: MCP Bridge — Bearer-Authentic Streamable HTTP MCP Server
+        scope:
+            - b3-qoder-backend/src/b3_backend/mcp_bridge/
+        source_files: []
+        children: []
+        depends_on: []
+        related_to:
+            - path: business_tools
+    store_and_migrations:
+        dir_name: Async SQLAlchemy Store & Alembic Migrations
+        title: Async SQLAlchemy Store & Alembic Migrations
+        scope:
+            - b3-qoder-backend/src/b3_backend/store/
+            - b3-qoder-backend/src/b3_backend/migrations/
+        source_files: []
+        children: []
+        depends_on: []
+        related_to: []
+    tests:
+        dir_name: Qoder Backend Test Suite (Unit, Contract & Shared Fixtures)
+        title: Qoder Backend Test Suite (Unit, Contract & Shared Fixtures)
+        scope:
+            - b3-qoder-backend/tests/
         source_files: []
         children: []
         depends_on: []

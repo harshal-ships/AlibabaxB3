@@ -1,0 +1,1 @@
+Contract tests require `RUN_CONTRACT=1` plus `QODER_SA_KEY` (and optionally `QODER_TEST_IDENTITY_ID`) in the environment; run with `uv run pytest -m contract`. All other tests run without Docker or external services because they use the in-memory SQLite fixture.

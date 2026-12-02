@@ -1,0 +1,3 @@
+- Tool input validation returns a uniform `{error: code, detail: str}` dict via the local `_err` helper rather than raising exceptions.
+- Caller identity is never taken from tool arguments — it is injected through `ToolContext.external_id` and bound to the session, with ownership checked in `BusinessClient.lookup_order`.
+- Cross-process operations are made crash-safe by claiming an outbox row before executing, completing it after, and submitting results with an idempotency key derived from the event id.

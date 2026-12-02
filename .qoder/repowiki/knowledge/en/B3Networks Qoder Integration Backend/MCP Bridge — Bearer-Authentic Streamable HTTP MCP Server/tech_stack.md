@@ -1,0 +1,1 @@
+FastAPI + Uvicorn for hosting; `mcp.server.mcpserver.MCPServer` (mcp>=2.3.0) with Streamable HTTP transport (`stateless_http=True`, `json_response=True`); Starlette ASGI middleware for bearer auth; `hmac.compare_digest` for constant-time token comparison.

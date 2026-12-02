@@ -1,0 +1,8 @@
+Internal layering is strictly bottom-up:
+- `events.py` defines the immutable `Event` dataclass and string constants for every Qoder event type — the single source of truth consumed by all other modules.
+- `client.py` implements `ForwardClient`, an httpx-based HTTP/SSE wrapper over `/sessions`, `/files`, and `/sessions/{id}/events/stream`. It centralizes auth header injection (via a pluggable `token_provider`), idempotency-key propagation, retry on 429/5xx with exponential backoff, and 401 SAT refresh. Typed exceptions (`SessionBusyError`, `IdentityDisabledError`, `BudgetExceededError`) encode server error semantics.
+- `sse.py` provides `SseConsumer`, the durable SSE loop per session. It enforces the ordering invariant claim→handle→done→CAS-cursor against `DedupRepo`/`CursorRepo`, gap-fills via `list_events` after premature EOF, and releases leases on handler failure so redelivery retries immediately.
+- `handlers.py` adds `RequiresActionHandler`, a composable middleware that intercepts `requires_action` stop reasons, dispatches custom tools to an optional executor, and submits `user.tool_confirmation` decisions (deny-by-default when no decider is wired).
+- `turn.py` wires everything into `TurnService.run_turn`: resolves identity+session (with silence-window rollover), posts `user.message`, runs `SseConsumer` with `RequiresActionHandler` + `_ReplyCollector`, and times out via `Settings.forward_turn_timeout_seconds`.
+
+Dependency direction is one-way: `turn → sse/handlers/client/events`; `sse/handlers → client/events`; `client → events`. External boundaries are `b3_backend.store.repos` (persistence), `b3_backend.admin.client.AdminClient` (identity/template bootstrap), and `b3_backend.tools.executor.BusinessClient` (custom tool execution).

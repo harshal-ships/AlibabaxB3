@@ -2,7 +2,20 @@
 
 <cite>
 **Referenced Files in This Document**
-- [B3Networks Qoder Integration Architecture.html](file://B3Networks Qoder Integration Architecture.html)
+- [pyproject.toml](file://b3-qoder-backend/pyproject.toml)
+- [__main__.py](file://b3-qoder-backend/src/b3_backend/__main__.py)
+- [app.py](file://b3-qoder-backend/src/b3_backend/app.py)
+- [config.py](file://b3-qoder-backend/src/b3_backend/config.py)
+- [adapter.py](file://b3-qoder-backend/src/b3_backend/telecom/adapter.py)
+- [turn.py](file://b3-qoder-backend/src/b3_backend/forward/turn.py)
+- [client.py](file://b3-qoder-backend/src/b3_backend/forward/client.py)
+- [sse.py](file://b3-qoder-backend/src/b3_backend/forward/sse.py)
+- [events.py](file://b3-qoder-backend/src/b3_backend/forward/events.py)
+- [manager.py](file://b3-qoder-backend/src/b3_backend/tokens/manager.py)
+- [models.py](file://b3-qoder-backend/src/b3_backend/store/models.py)
+- [repos.py](file://b3-qoder-backend/src/b3_backend/store/repos.py)
+- [admin.py](file://b3-qoder-backend/src/b3_backend/http_api/admin.py)
+- [server.py](file://b3-qoder-backend/src/b3_backend/mcp_bridge/server.py)
 </cite>
 
 ## Table of Contents
@@ -15,335 +28,398 @@
 7. [Performance Considerations](#performance-considerations)
 8. [Troubleshooting Guide](#troubleshooting-guide)
 9. [Conclusion](#conclusion)
-10. [Appendices](#appendices)
 
 ## Introduction
-This document provides the project overview for the B3Networks Qoder Integration, an architectural design that connects B3Networks’ telecom infrastructure with Alibaba Cloud’s Qoder Cloud Agents platform using Forward Mode. The integration enables AgentDuet (the telecom layer) to communicate securely and reliably with Qoder Cloud Agents while preserving multi-user isolation, observability, auditability, and extensibility through tools and voice conversations.
+B3 Networks Qoder Integration Backend is a bridge that connects WhatsApp and telecom communications to AI-powered conversations through the Qoder Cloud platform using AgentDuet. It implements forward mode, where inbound messages are translated into Qoder sessions, processed as turns, and streamed back as replies. The service manages identity and session state, handles real-time event consumption via Server-Sent Events (SSE), and provides administrative endpoints for template bootstrap, identity management, and file uploads. It also supports an optional Business MCP pilot for tool-driven interactions scoped by authenticated callers.
 
-Key goals:
-- Move the agent runtime to a fully managed cloud service while keeping AgentDuet as the telecom access plane.
-- Provide secure, short-lived authentication per user and per administrative operation.
-- Support the in-scope channels: WhatsApp (`WA`) messaging and Virtual Number / Telco Voice (`TELCO`) calls, via the `agentduet==1.1.0b13` Python SDK.
-- Enable tool integration via custom tools and MCP services.
-- Offer administrative functions for templates, identities, usage, and policy configuration.
-
-**Channel scope**: WhatsApp and Telco voice are in scope. DDUET / BaChat (`DDUET`, `SendDduetMessage` and related SDK APIs) is **out of scope** and excluded from this integration; there is no SMS channel.
-
-Target audience:
-- Telecom operators integrating AI agents into existing telecom systems.
-- AI agent developers building agent capabilities on top of Qoder Cloud Agents.
-- Platform engineers responsible for security, scalability, and operational reliability.
-
-Why this matters:
-- Modern telecom-AI applications require secure, scalable, and observable agent runtimes that can integrate with legacy business systems and new model catalogs without exposing long-lived credentials or complex state management at the edge.
-
-**Section sources**
-- [B3Networks Qoder Integration Architecture.html:120-125](file://B3Networks Qoder Integration Architecture.html#L120-L125)
+Key concepts used throughout this document:
+- Forward mode: the integration pattern where the backend submits user events to Qoder and consumes agent events to produce replies.
+- Turn service: the component that orchestrates one inbound message into a complete conversation turn with Qoder.
+- SAT tokens: short-lived access tokens issued for administrator operations and per-identity operations; managed securely in memory with metadata persisted for revocation.
 
 ## Project Structure
-The repository contains a single architecture guide describing the target system, component responsibilities, flows, and operational considerations. It is organized by solution sections covering overview, scope, authentication, resource model, message flow, tool integration, session states, observability, audit, file handling, voice conversations, API reference, pilot scope, and references.
+The project is organized around clear responsibilities:
+- Application composition and lifecycle: FastAPI server, signal handling, shared HTTP client, and background tasks.
+- Telecom adapter: integrates with AgentDuet to receive WhatsApp messages and send replies.
+- Forward layer: REST + SSE client to Qoder, turn orchestration, and event processing.
+- Token management: issues and caches Administrator and Identity SATs, supports revocation.
+- Persistence: SQLAlchemy models and repositories for identities, sessions, deduplication, cursors, outbox, and usage.
+- Admin API: Bearer-guarded endpoints for bootstrapping templates, ensuring identities, and uploading files.
+- MCP bridge: optional Streamable HTTP business tools with caller-scoped permissions.
 
 ```mermaid
 graph TB
-A["Channels<br/>Telkomsel Network<br/>WhatsApp"] --> B["AgentDuet<br/>Telecom Layer"]
-B --> C["Backend Server<br/>Integration Service"]
-C --> D["Qoder Cloud Agents<br/>Forward Mode"]
-C --> E["Business Systems<br/>Orders · CRM · Internal APIs"]
-C --> F["Secrets Store<br/>SA Key"]
-C --> G["Mapping Store<br/>external_id → identity_id<br/>conversation → session_id"]
-D --> H["Model Catalog<br/>Qwen Series"]
-D --> I["Managed Sandbox<br/>Ubuntu 22.04"]
-D --> J["MCP Connector<br/>Credentials from Vault"]
+subgraph "Process"
+A["FastAPI App<br/>app.py"]
+B["Telecom Adapter<br/>adapter.py"]
+C["Turn Service<br/>turn.py"]
+D["Forward Client<br/>client.py"]
+E["SSE Consumer<br/>sse.py"]
+F["Token Manager<br/>manager.py"]
+G["Admin Client<br/>admin.py"]
+H["Store Repositories<br/>repos.py"]
+I["DB Models<br/>models.py"]
+J["Admin API Router<br/>admin.py"]
+K["MCP Bridge Server<br/>server.py"]
+end
+A --> B
+A --> J
+A --> K
+B --> C
+C --> D
+C --> E
+D --> F
+G --> F
+C --> H
+H --> I
+J --> G
+J --> D
+K --> H
 ```
 
 **Diagram sources**
-- [B3Networks Qoder Integration Architecture.html:120-200](file://B3Networks Qoder Integration Architecture.html#L120-L200)
+- [app.py:39-175](file://b3-qoder-backend/src/b3_backend/app.py#L39-L175)
+- [adapter.py:53-187](file://b3-qoder-backend/src/b3_backend/telecom/adapter.py#L53-L187)
+- [turn.py:59-187](file://b3-qoder-backend/src/b3_backend/forward/turn.py#L59-L187)
+- [client.py:76-244](file://b3-qoder-backend/src/b3_backend/forward/client.py#L76-L244)
+- [sse.py:55-129](file://b3-qoder-backend/src/b3_backend/forward/sse.py#L55-L129)
+- [manager.py:50-179](file://b3-qoder-backend/src/b3_backend/tokens/manager.py#L50-L179)
+- [admin.py:34-139](file://b3-qoder-backend/src/b3_backend/admin/client.py#L34-L139)
+- [repos.py:32-291](file://b3-qoder-backend/src/b3_backend/store/repos.py#L32-L291)
+- [models.py:22-137](file://b3-qoder-backend/src/b3_backend/store/models.py#L22-L137)
+- [admin.py:20-78](file://b3-qoder-backend/src/b3_backend/http_api/admin.py#L20-L78)
+- [server.py:47-116](file://b3-qoder-backend/src/b3_backend/mcp_bridge/server.py#L47-L116)
 
 **Section sources**
-- [B3Networks Qoder Integration Architecture.html:120-200](file://B3Networks Qoder Integration Architecture.html#L120-L200)
+- [pyproject.toml:1-60](file://b3-qoder-backend/pyproject.toml#L1-L60)
+- [__main__.py:1-16](file://b3-qoder-backend/src/b3_backend/__main__.py#L1-L16)
+- [app.py:39-175](file://b3-qoder-backend/src/b3_backend/app.py#L39-L175)
 
 ## Core Components
-- Channels: Telkomsel virtual numbers (voice) and WhatsApp Business Account provide user access points.
-- AgentDuet: Telecom layer managing numbers, voice, messaging, sessions, and connections; accessed from the Backend Server through the `agentduet==1.1.0b13` Python SDK (`SessionManager` / `Session` / `Call`).
-- Backend Server: Integration service implementing the AgentDuet SDK adapter, identity/session mapping, forward client, tool handlers, token manager, and admin module.
-- Qoder Cloud Agents: Fully managed runtime in Forward Mode providing the forward layer, agent loop, model catalog, sessions/events, sandbox, files/memory/drive, usage aggregation, policies, and vault.
-- Business Systems: Orders, CRM, and internal APIs accessed via custom tools and MCP services.
-- Secrets Store: Stores the SA Key used to issue short-lived tokens.
-- Mapping Store: Maps external identifiers to identity IDs and conversation IDs to session IDs.
-
-Component roles:
-- AgentDuet SDK Adapter: Inbound sessions, text replies, and call audio relay.
-- Identity and Session Mapper: User-to-identity and conversation-to-session mapping.
-- Forward Client: Session creation, event submission, SSE consumption, retry backoff.
-- Tool Handlers: Custom tool execution against business APIs and AgentDuet session actions.
-- Token Manager: Retrieves SA Key, issues Administrator SAT and Identity SAT, caches tokens.
-- Admin Module: Template and Identity maintenance, usage readout.
+- Application entrypoint and lifecycle:
+  - Initializes settings, database engine, repositories, token manager, admin client, forward client, turn service, and telecom adapter.
+  - Runs FastAPI server and AgentDuet session manager concurrently under a single TaskGroup with unified shutdown.
+- Telecom adapter:
+  - Receives WhatsApp messages via AgentDuet, deduplicates, opens a session, runs a turn, and sends replies with retry/backoff.
+- Turn service:
+  - Resolves identity and active session, creates or reuses sessions based on silence window, submits user.message, streams agent events, and collects reply text.
+- Forward client:
+  - Implements Qoder forward REST and SSE contracts: create session, upload file, submit event, list events, stream events, with retries and auth refresh.
+- SSE consumer:
+  - Per-session event loop with crash-safe replay, dedup, cursor advancement, and bounded reconnect backoff.
+- Token manager:
+  - Issues Administrator and Identity SATs, caches them with skew-based refresh, persists metadata for revocation, and invalidates on auth errors.
+- Store repositories and models:
+  - Exactly-once processing leases, monotonic SSE cursors, identity/session mapping, tool outbox, and usage ledger structures.
+- Admin API:
+  - Bearer-guarded endpoints to bootstrap templates, ensure identities, and upload files to Qoder.
+- MCP bridge:
+  - Optional Streamable HTTP business tools with caller-scoped permissions and DNS-rebinding protection.
 
 **Section sources**
-- [B3Networks Qoder Integration Architecture.html:120-200](file://B3Networks Qoder Integration Architecture.html#L120-L200)
+- [app.py:39-175](file://b3-qoder-backend/src/b3_backend/app.py#L39-L175)
+- [adapter.py:53-187](file://b3-qoder-backend/src/b3_backend/telecom/adapter.py#L53-L187)
+- [turn.py:59-187](file://b3-qoder-backend/src/b3_backend/forward/turn.py#L59-L187)
+- [client.py:76-244](file://b3-qoder-backend/src/b3_backend/forward/client.py#L76-L244)
+- [sse.py:55-129](file://b3-qoder-backend/src/b3_backend/forward/sse.py#L55-L129)
+- [manager.py:50-179](file://b3-qoder-backend/src/b3_backend/tokens/manager.py#L50-L179)
+- [repos.py:32-291](file://b3-qoder-backend/src/b3_backend/store/repos.py#L32-L291)
+- [models.py:22-137](file://b3-qoder-backend/src/b3_backend/store/models.py#L22-L137)
+- [admin.py:20-78](file://b3-qoder-backend/src/b3_backend/http_api/admin.py#L20-L78)
+- [server.py:47-116](file://b3-qoder-backend/src/b3_backend/mcp_bridge/server.py#L47-L116)
 
 ## Architecture Overview
-The target architecture moves the agent runtime to Qoder Cloud Agents while retaining AgentDuet as the telecom access plane. The Backend Server acts as the integration service, creating Sessions on Cloud Agents for each conversation based on a Template and an Identity. Communication uses HTTPS and SSE for events, with optional Realtime API for voice.
+The system composes several layers:
+- Edge integration via AgentDuet receives WhatsApp messages and maintains sessions.
+- Turn service orchestrates Qoder forward mode: identity resolution, session lifecycle, event submission, and reply collection.
+- Forward client communicates with Qover REST APIs and consumes SSE for streaming agent responses.
+- Token manager secures all calls to Qoder with Administrator and Identity SATs.
+- Persistence ensures exactly-once processing, monotonic event ordering, and durable session mappings.
+- Admin API exposes operational controls; MCP bridge optionally exposes business tools.
 
 ```mermaid
 sequenceDiagram
-participant U as "User"
-participant CH as "Channels"
-participant AD as "AgentDuet"
-participant BS as "Backend Server"
-participant FC as "Forward Client"
-participant QA as "Qoder Cloud Agents"
-participant MC as "Model Catalog"
-participant MS as "Business Systems"
-U->>CH : Message/Voice
-CH->>AD : Inbound session
-AD->>BS : Session callback
-BS->>FC : Create session (Template + Identity)
-FC->>QA : Session request (Identity SAT)
-QA-->>FC : SSE events
-FC->>BS : agent.message / agent.custom_tool_use
-BS->>MS : Tool handler call
-MS-->>BS : Result
-BS->>FC : user.custom_tool_result
-FC->>QA : Submit result
-QA-->>FC : agent.message
-FC->>BS : Reply
-BS->>AD : Text reply / audio relay
-AD->>CH : Deliver response
-CH->>U : Response
+participant WA as "WhatsApp / AgentDuet"
+participant TA as "TelecomAdapter"
+participant TS as "TurnService"
+participant FC as "ForwardClient"
+participant Q as "Qoder API"
+participant SC as "SseConsumer"
+participant DB as "SQLAlchemy Repos"
+WA->>TA : IncomingMessage
+TA->>DB : DedupRepo.claim()
+TA->>TS : run_turn(external_id, conversation, text, message_id)
+TS->>DB : MappingRepo.get_active_session()
+alt Active within silence window
+TS->>DB : MappingRepo.touch_session()
+else New or expired
+TS->>FC : create_session(identity_id, template_id)
+TS->>DB : MappingRepo.save_session()/rollover_session()
+end
+TS->>FC : submit_event(user.message)
+TS->>SC : start consumer(identity_id, session_id)
+SC->>Q : GET /sessions/{id}/events/stream
+Q-->>SC : SSE events (agent.message deltas)
+SC->>DB : DedupRepo.mark_done(), CursorRepo.advance()
+SC-->>TS : collected text
+TS-->>TA : reply text
+TA->>WA : SendWAMessage(reply)
 ```
 
 **Diagram sources**
-- [B3Networks Qoder Integration Architecture.html:120-200](file://B3Networks Qoder Integration Architecture.html#L120-L200)
-
-**Section sources**
-- [B3Networks Qoder Integration Architecture.html:120-200](file://B3Networks Qoder Integration Architecture.html#L120-L200)
+- [adapter.py:95-187](file://b3-qoder-backend/src/b3_backend/telecom/adapter.py#L95-L187)
+- [turn.py:99-187](file://b3-qoder-backend/src/b3_backend/forward/turn.py#L99-L187)
+- [client.py:143-244](file://b3-qoder-backend/src/b3_backend/forward/client.py#L143-L244)
+- [sse.py:74-129](file://b3-qoder-backend/src/b3_backend/forward/sse.py#L74-L129)
+- [repos.py:32-149](file://b3-qoder-backend/src/b3_backend/store/repos.py#L32-L149)
 
 ## Detailed Component Analysis
 
-### Authentication and Security
-Authentication relies on a long-lived SA Key stored in a secrets store chosen by B3Networks. The Backend Server issues two types of short-lived tokens:
-- Administrator SAT: For templates, identities, and usage operations.
-- Identity SAT: For all sessions belonging to one end user.
-
-Token issuance flow:
-1. Backend Server reads SA Key from secrets store.
-2. Backend Server exchanges SA Key for Administrator SAT via token exchange endpoint.
-3. Backend Server uses Administrator SAT for admin requests.
-4. Backend Server requests Identity SAT for a specific identity.
-5. Backend Server uses Identity SAT for session requests and SSE streams.
-
-Security characteristics:
-- Short-lived tokens reduce exposure risk.
-- Scoped permissions limit administrative vs. per-user operations.
-- Tokens are kept in process memory and not persisted.
+### Application Composition and Lifecycle
+- Builds FastAPI app, mounts MCP sub-app if configured, includes admin router guarded by bearer dependency.
+- Manages a shared httpx.AsyncClient, initializes TokenManager, MappingRepo, AdminClient, ForwardClient, TurnService, and TelecomAdapter.
+- Runs HTTP server and AgentDuet session manager concurrently; handles SIGINT/SIGTERM and disposes resources.
 
 ```mermaid
 flowchart TD
-Start(["Startup"]) --> ReadSA["Read SA Key from Secrets Store"]
-ReadSA --> AdminSAT["Exchange SA Key for Administrator SAT"]
-AdminSAT --> UseAdmin["Use Administrator SAT for Admin APIs"]
-AdminSAT --> IdSAT["Request Identity SAT for End User"]
-IdSAT --> UseIdSAT["Use Identity SAT for Session Requests"]
-UseIdSAT --> SSE["Consume SSE Event Stream"]
-UseAdmin --> End(["Operate"])
-SSE --> End
+Start(["Process Start"]) --> Settings["Load Settings"]
+Settings --> Engine["Build Engine & SessionMaker"]
+Engine --> Repos["Init Repositories"]
+Repos --> Tokens["Init TokenManager"]
+Tokens --> Admin["Init AdminClient"]
+Admin --> Forward["Init ForwardClient"]
+Forward --> Turn["Init TurnService"]
+Turn --> Telecom["Init TelecomAdapter"]
+Telecom --> ServeHTTP["Start HTTP Server"]
+ServeHTTP --> RunAgentDuet["Run AgentDuet SessionManager"]
+RunAgentDuet --> WaitSignals["Wait for Signals"]
+WaitSignals --> Shutdown["Shutdown: stop HTTP, disconnect AgentDuet, dispose engine"]
 ```
 
 **Diagram sources**
-- [B3Networks Qoder Integration Architecture.html:120-200](file://B3Networks Qoder Integration Architecture.html#L120-L200)
+- [app.py:39-175](file://b3-qoder-backend/src/b3_backend/app.py#L39-L175)
 
 **Section sources**
-- [B3Networks Qoder Integration Architecture.html:120-200](file://B3Networks Qoder Integration Architecture.html#L120-L200)
+- [app.py:39-175](file://b3-qoder-backend/src/b3_backend/app.py#L39-L175)
+- [__main__.py:1-16](file://b3-qoder-backend/src/b3_backend/__main__.py#L1-L16)
 
-### Resource Model and Multi-User Design
-- Identity: Represents an end user in Forward; mapped from channel identifiers.
-- Template: Defines model, system prompt, tools, MCP, and skills.
-- Session: Runtime context per conversation, isolated by Identity.
-- Usage Aggregation: Tracks session count, active time, and Credits by Template and Identity.
-
-Multi-user isolation:
-- Each end user maps to a unique Identity.
-- Sessions are created per conversation and bound to an Identity.
-- Files, memory, and drive are isolated by Identity.
-
-**Section sources**
-- [B3Networks Qoder Integration Architecture.html:120-200](file://B3Networks Qoder Integration Architecture.html#L120-L200)
-
-### Message Flow
-Channel patterns:
-- Messaging (Direct Conversation): Backend Server sends user.message and delivers agent.message via AgentDuet.
-- Voice (Realtime Conversation Beta): Backend Server relays audio between AgentDuet calls and the Realtime API; Cloud Agents handles speech and background work.
-- Voice Task Delegation: A real-time voice model handles the call; lookup/transaction tasks go to Cloud Agents via tool calls.
-- Agent-Initiated Outreach: Agent calls a custom tool declared in the Template; Backend Server opens a session and sends messages through AgentDuet.
+### Telecom Adapter (WhatsApp Inbound/Outbound)
+- Registers incoming message handler; ignores non-WA networks.
+- Serializes per-conversation turns using locks; deduplicates by IncomingMessage.id.
+- Opens AgentDuet session, keeps alive during turn, and sends replies with retry/backoff for overflow/timeout.
 
 ```mermaid
 flowchart TD
-Inbound["Inbound Channel Event"] --> Map["Map external_id to identity_id<br/>Map conversation to session_id"]
-Map --> CreateSession["Create Session with Template + Identity"]
-CreateSession --> SendMsg["Send user.message"]
-SendMsg --> Events["Consume SSE Events"]
-Events --> ToolUse{"agent.custom_tool_use?"}
-ToolUse --> |Yes| ExecTool["Execute Tool Handler"]
-ExecTool --> SubmitResult["Submit user.custom_tool_result"]
-ToolUse --> |No| Reply["Deliver agent.message"]
-SubmitResult --> Events
-Reply --> Outbound["Deliver via AgentDuet"]
+A["on_incoming_message"] --> B{"Network == WA?"}
+B -- No --> X["Ignore"]
+B -- Yes --> C["Get conversation lock"]
+C --> D["DedupRepo.claim(wa_msg, id)"]
+D --> E{"Claimed?"}
+E -- No --> Y["Skip redelivery"]
+E -- Yes --> F["Open session + keep_alive"]
+F --> G["TurnService.run_turn(...)"]
+G --> H{"Reply present?"}
+H -- Yes --> I["SendWAMessage(reply) with retries"]
+H -- No --> J["No reply sent"]
+I --> K["DedupRepo.mark_done"]
+J --> K
 ```
 
 **Diagram sources**
-- [B3Networks Qoder Integration Architecture.html:120-200](file://B3Networks Qoder Integration Architecture.html#L120-L200)
+- [adapter.py:95-187](file://b3-qoder-backend/src/b3_backend/telecom/adapter.py#L95-L187)
 
 **Section sources**
-- [B3Networks Qoder Integration Architecture.html:120-200](file://B3Networks Qoder Integration Architecture.html#L120-L200)
+- [adapter.py:53-187](file://b3-qoder-backend/src/b3_backend/telecom/adapter.py#L53-L187)
 
-### Tool Integration
-Custom tools:
-- Implemented in the Backend Server.
-- Call B3Networks internal APIs and AgentDuet session actions.
-- Exposed to Cloud Agents via agent.custom_tool_use and user.custom_tool_result events.
+### Turn Service (One Message -> One Turn)
+- Ensures identity exists and resolves active session; rolls over after silence window.
+- Submits user.message with idempotency key; streams agent events until idle/end_turn.
+- Integrates custom tool execution and requires-action handling; enforces turn timeout.
 
-MCP services:
-- Direct agent calls through mcp_servers to business system MCP endpoints.
-- Credentials supplied by a Vault.
-- Managed by Qoder Cloud Agents.
+```mermaid
+flowchart TD
+S(["run_turn"]) --> R["_resolve(external_id, conversation)"]
+R --> T["Submit user.message(idempotency=msg-{message_id})"]
+T --> C["Create SseConsumer + RequiresActionHandler"]
+C --> W["Wait for collector.done(timeout)"]
+W --> O["Return collected text"]
+```
+
+**Diagram sources**
+- [turn.py:85-187](file://b3-qoder-backend/src/b3_backend/forward/turn.py#L85-L187)
+
+**Section sources**
+- [turn.py:59-187](file://b3-qoder-backend/src/b3_backend/forward/turn.py#L59-L187)
+
+### Forward Client (Qoder REST + SSE)
+- Implements session creation, file upload, event submission, event history, and SSE streaming.
+- Retries transient errors (429/5xx) with exponential delays; refreshes Identity SAT on 401.
+- Maps specific error codes to typed exceptions (SessionBusyError, IdentityDisabledError, BudgetExceededError).
 
 ```mermaid
 classDiagram
-class BackendServer {
-+AgentDuetSDKAdapter()
-+IdentitySessionMapper()
-+ForwardClient()
-+ToolHandlers()
-+TokenManager()
-+AdminModule()
+class ForwardClient {
++refresh_auth(identity_id) void
++create_session(identity_id, template_id, budget?, file_ids?, idempotency_key) string
++upload_file(identity_id, content, filename, content_type?, idempotency_key?) string
++submit_event(identity_id, session_id, event_type, payload, idempotency_key) string[]
++list_events(identity_id, session_id, after_id?) Event[]
++stream(identity_id, session_id, last_event_id?) AsyncIterator~EventSource~
 }
-class QoderCloudAgents {
-+ForwardLayer()
-+AgentLoop()
-+ModelCatalog()
-+SessionsEvents()
-+ManagedSandbox()
-+MCPServices()
+class Event {
++id string
++type string
++session_id string
++processed_at string
++data dict
++stop_reason_type string?
 }
-class BusinessSystems {
-+OrdersAPI()
-+CRMAPI()
-+InternalAPIs()
-}
-BackendServer --> QoderCloudAgents : "HTTPS/SSE"
-BackendServer --> BusinessSystems : "Custom Tools"
-QoderCloudAgents --> BusinessSystems : "MCP Services"
+ForwardClient --> Event : "produces"
 ```
 
 **Diagram sources**
-- [B3Networks Qoder Integration Architecture.html:120-200](file://B3Networks Qoder Integration Architecture.html#L120-L200)
+- [client.py:76-244](file://b3-qoder-backend/src/b3_backend/forward/client.py#L76-L244)
+- [events.py:1-29](file://b3-qoder-backend/src/b3_backend/forward/events.py#L1-L29)
 
 **Section sources**
-- [B3Networks Qoder Integration Architecture.html:120-200](file://B3Networks Qoder Integration Architecture.html#L120-L200)
+- [client.py:76-244](file://b3-qoder-backend/src/b3_backend/forward/client.py#L76-L244)
+- [events.py:1-29](file://b3-qoder-backend/src/b3_backend/forward/events.py#L1-L29)
 
-### Session States
-- Sessions represent per-conversation runtime contexts.
-- State, trace, and usage are tracked by Qoder Cloud Agents.
-- Sessions are isolated by Identity and backed by managed storage.
+### SSE Consumer (Crash-Safe Replay)
+- Maintains monotonic cursor with CAS; processes events with dedup lease lifecycle.
+- On 401, refreshes Identity SAT; on transport/handler failures, releases lease and reconnects with backoff.
 
-Operational implications:
-- Reliable session lifecycle management is critical for multi-user support.
-- Observability and audit hooks enable reconciliation and compliance.
+```mermaid
+flowchart TD
+L(["run(identity_id, session_id, handler)"]) --> G["Get cursor"]
+G --> H["Gap-fill list_events(after_id=cursor)"]
+H --> P["Connect stream(last_event_id=cursor)"]
+P --> E["Parse SSE -> Event"]
+E --> D["DedupRepo.claim(sse_event, event.id)"]
+D --> |False| R["Return current cursor"]
+D --> |True| N["handler(event)"]
+N --> M["DedupRepo.mark_done()"]
+M --> A["CursorRepo.advance(expected=cursor)"]
+A --> U["Update cursor or adopt stored"]
+U --> P
+```
 
-**Section sources**
-- [B3Networks Qoder Integration Architecture.html:120-200](file://B3Networks Qoder Integration Architecture.html#L120-L200)
-
-### Observability, Audit, and Reconciliation
-- Usage aggregation tracks session counts, active time, and Credits by Template and Identity.
-- Hooks allow auditing at key lifecycle points such as user prompt submission, post-tool use, and session stop.
-- Reconciliation ensures consistency between Backend Server mappings and Cloud Agents sessions.
-
-**Section sources**
-- [B3Networks Qoder Integration Architecture.html:120-200](file://B3Networks Qoder Integration Architecture.html#L120-L200)
-
-### File Q&A and Knowledge Retrieval
-- Files, memory, and drive are isolated by Identity.
-- Templates define knowledge retrieval behavior and tool availability.
-- Backend Server manages session-level interactions with these resources.
+**Diagram sources**
+- [sse.py:55-129](file://b3-qoder-backend/src/b3_backend/forward/sse.py#L55-L129)
 
 **Section sources**
-- [B3Networks Qoder Integration Architecture.html:120-200](file://B3Networks Qoder Integration Architecture.html#L120-L200)
+- [sse.py:55-129](file://b3-qoder-backend/src/b3_backend/forward/sse.py#L55-L129)
 
-### Voice Conversations
-- Realtime API supports PCM16 audio at 16 kHz and 24 kHz.
-- Backend Server relays audio between AgentDuet calls and the Realtime API.
-- Cloud Agents handles speech processing and background work.
+### Token Manager (Administrator and Identity SATs)
+- Issues Administrator SAT via openapi exchange; issues Identity SAT per identity_id.
+- Caches tokens with skew-based refresh; persists metadata (auth_token_id, timestamps); supports revocation.
 
-Operational notes:
-- Voice mode requires robust streaming and low-latency handling.
-- Background tasks can be executed by the agent loop during voice sessions.
+```mermaid
+classDiagram
+class TokenManager {
++admin_sat() string
++identity_sat(identity_id) string
++invalidate(identity_id?) void
++revoke(auth_token_id, reason) void
+}
+class IssuedToken {
++auth_token_id string
++identity_id string
++issued_at datetime
++expires_at datetime
++revoked_at datetime?
+}
+TokenManager --> IssuedToken : "persists metadata only"
+```
+
+**Diagram sources**
+- [manager.py:50-179](file://b3-qoder-backend/src/b3_backend/tokens/manager.py#L50-L179)
+- [models.py:128-137](file://b3-qoder-backend/src/b3_backend/store/models.py#L128-L137)
 
 **Section sources**
-- [B3Networks Qoder Integration Architecture.html:120-200](file://B3Networks Qoder Integration Architecture.html#L120-L200)
+- [manager.py:50-179](file://b3-qoder-backend/src/b3_backend/tokens/manager.py#L50-L179)
 
-### Administrative Functions
-- Templates: Define model selection, system prompts, tools, MCP, and skills.
-- Identities: Manage end-user mappings and per-user configurations.
-- Usage: Read out session metrics and credits.
-- Policies and Vault: Control tool permissions and credential management.
+### Admin API (Bearer-Guarded Operations)
+- Bootstrap template by name/model/environment; ensure identity by external_id; upload files up to 500 MiB.
+- Errors mapped to appropriate HTTP status codes; file upload gated behind ForwardClient availability.
 
 **Section sources**
-- [B3Networks Qoder Integration Architecture.html:120-200](file://B3Networks Qoder Integration Architecture.html#L120-L200)
+- [admin.py:20-78](file://b3-qoder-backend/src/b3_backend/http_api/admin.py#L20-L78)
+- [client.py:166-192](file://b3-qoder-backend/src/b3_backend/forward/client.py#L166-L192)
+
+### MCP Bridge (Business Tools Pilot)
+- Exposes business tools (lookup order, search knowledge base) with caller scoping from authentication context.
+- Supports workspace-scoped and identity-scoped credentials; validates customer_id binding.
+
+**Section sources**
+- [server.py:47-116](file://b3-qoder-backend/src/b3_backend/mcp_bridge/server.py#L47-L116)
 
 ## Dependency Analysis
-The integration introduces clear boundaries:
-- AgentDuet depends on Channels and exposes telecom capabilities to the Backend Server.
-- Backend Server depends on AgentDuet SDK, Mapping Store, Secrets Store, Business Systems, and Qoder Cloud Agents.
-- Qoder Cloud Agents depend on Model Catalog, Managed Sandbox, MCP Connector, and Policies/Vault.
+Technology stack and core dependencies:
+- Python 3.12+ runtime.
+- FastAPI and uvicorn for HTTP serving.
+- AgentDuet SDK for WhatsApp/telecom edge integration.
+- httpx and httpx-sse for Qoder REST and SSE communication.
+- SQLAlchemy async drivers (asyncpg, aiosqlite) for persistence.
+- Alembic for migrations.
+- Pydantic-settings for configuration.
+- Structlog, Prometheus client, soxr for logging, metrics, and audio resampling.
 
 ```mermaid
 graph LR
-Channels["Channels"] --> AgentDuet["AgentDuet"]
-AgentDuet --> BackendServer["Backend Server"]
-BackendServer --> MappingStore["Mapping Store"]
-BackendServer --> SecretsStore["Secrets Store"]
-BackendServer --> BusinessSystems["Business Systems"]
-BackendServer --> QoderCloudAgents["Qoder Cloud Agents"]
-QoderCloudAgents --> ModelCatalog["Model Catalog"]
-QoderCloudAgents --> ManagedSandbox["Managed Sandbox"]
-QoderCloudAgents --> MCPServices["MCP Services"]
-QoderCloudAgents --> PoliciesVault["Policies & Vault"]
+A["Python 3.12+"] --> B["FastAPI + uvicorn"]
+A --> C["AgentDuet SDK"]
+A --> D["httpx + httpx-sse"]
+A --> E["SQLAlchemy async drivers"]
+A --> F["Alembic"]
+A --> G["Pydantic-settings"]
+A --> H["structlog / prometheus-client / soxr"]
 ```
 
 **Diagram sources**
-- [B3Networks Qoder Integration Architecture.html:120-200](file://B3Networks Qoder Integration Architecture.html#L120-L200)
+- [pyproject.toml:1-60](file://b3-qoder-backend/pyproject.toml#L1-L60)
 
 **Section sources**
-- [B3Networks Qoder Integration Architecture.html:120-200](file://B3Networks Qoder Integration Architecture.html#L120-L200)
+- [pyproject.toml:1-60](file://b3-qoder-backend/pyproject.toml#L1-L60)
 
 ## Performance Considerations
-- Streaming: SSE and Realtime API require efficient event handling and low-latency audio relay.
-- Retry Backoff: Forward Client should implement resilient retry strategies for network failures.
-- Token Caching: Minimize token exchange overhead by caching short-lived tokens within their validity window.
-- Concurrency: Scale Backend Server instances to handle concurrent sessions and voice streams.
-- Isolation: Ensure Identity-based isolation prevents cross-user resource contention.
+- Concurrency model:
+  - Per-conversation locks prevent head-of-line blocking while allowing parallelism across users.
+  - Shared httpx.AsyncClient reduces connection overhead.
+- Backpressure and retries:
+  - ForwardClient and AdminClient implement bounded retries with exponential backoff for 429/5xx.
+  - TelecomAdapter retries on OutboundOverflowError/RequestTimeoutError and specific error codes.
+- Crash safety:
+  - DedupRepo provides exactly-once semantics with processing leases and stale reclaim.
+  - CursorRepo uses CAS to ensure monotonic SSE progress.
+- Timeouts:
+  - TurnService enforces forward_turn_timeout_seconds to avoid hanging sessions.
+- Memory and limits:
+  - File upload capped at 500 MiB; SAT strings kept in process memory only; metadata persisted.
 
 [No sources needed since this section provides general guidance]
 
 ## Troubleshooting Guide
-Common areas to investigate:
-- Authentication failures: Verify SA Key retrieval and token exchange endpoints; check scopes and lifetimes.
-- Session mapping errors: Validate external_id to identity_id and conversation to session_id mappings.
-- Tool execution issues: Inspect custom tool handlers and MCP service connectivity; verify Vault credentials.
-- Voice stream problems: Check PCM16 format, sample rates, and WSS connectivity; monitor latency and packet loss.
-- Observability gaps: Review hooks and usage aggregation to ensure audit trails and reconciliation data are complete.
+Common issues and resolutions:
+- Authentication failures:
+  - 401 responses trigger Identity SAT refresh; verify SA Key secret and SAT TTL configuration.
+- Session busy or identity disabled:
+  - 409 SessionBusyError indicates a concurrent turn; serialize per conversation and retry after idle.
+  - 409 IdentityDisabledError is terminal for the turn; surface to caller and stop retries.
+- Budget exceeded:
+  - 400 BudgetExceededError requires increasing session credits via session update.
+- SSE gaps and replays:
+  - Premature EOF triggers gap-fill via list_events; ensure cursor advances only after durable handling.
+- Startup cleanup:
+  - On startup, reset_processing clears orphaned leases from previous runs.
 
 **Section sources**
-- [B3Networks Qoder Integration Architecture.html:120-200](file://B3Networks Qoder Integration Architecture.html#L120-L200)
+- [client.py:33-50](file://b3-qoder-backend/src/b3_backend/forward/client.py#L33-L50)
+- [client.py:132-141](file://b3-qoder-backend/src/b3_backend/forward/client.py#L132-L141)
+- [sse.py:1-18](file://b3-qoder-backend/src/b3_backend/forward/sse.py#L1-L18)
+- [repos.py:102-107](file://b3-qoder-backend/src/b3_backend/store/repos.py#L102-L107)
 
 ## Conclusion
-The B3Networks Qoder Integration leverages Qoder Cloud Agents in Forward Mode to modernize the agent runtime while preserving AgentDuet as the telecom access plane. This architecture delivers secure multi-user isolation, scalable session management, comprehensive observability, and flexible tool integration across messaging and voice channels. By centralizing administration and leveraging short-lived tokens, it meets enterprise requirements for security, compliance, and operational control.
+The B3 Networks Qoder Integration Backend provides a robust, secure, and scalable bridge between WhatsApp/telecom channels and Qoder Cloud agents. It implements forward mode with precise session and identity management, resilient real-time event processing, and strong operational controls. The architecture balances simplicity with reliability through careful use of deduplication, monotonic cursors, bounded retries, and SAT-based authorization. For beginners, it offers a clear path from inbound messages to AI replies; for experienced developers, it exposes well-defined components and contracts for evaluation and extension.
 
 [No sources needed since this section summarizes without analyzing specific files]
-
-## Appendices
-- Pilot Scope: Enterprise pilot parameters and rollout criteria.
-- References: Links to SDK documentation, API endpoints, and operational guides.
-
-[No sources needed since this section provides general guidance]

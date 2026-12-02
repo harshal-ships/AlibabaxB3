@@ -1,11 +1,20 @@
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 
-from sqlalchemy import Insert, delete, select, update
+from sqlalchemy import Insert, delete, func, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from b3_backend.store.models import Dedup, Identity, Session, SseCursor, ToolOutbox
+from b3_backend.store.models import (
+    Dedup,
+    Identity,
+    Session,
+    SessionUsage,
+    SseCursor,
+    ToolOutbox,
+    UsageLedger,
+)
 
 
 def _utcnow() -> datetime:
@@ -19,7 +28,12 @@ def _as_utc(value: datetime) -> datetime:
 
 def _insert_ignore(
     session: AsyncSession,
-    model: type[Dedup] | type[SseCursor] | type[Identity] | type[ToolOutbox],
+    model: type[Dedup]
+    | type[SseCursor]
+    | type[Identity]
+    | type[ToolOutbox]
+    | type[UsageLedger]
+    | type[SessionUsage],
     values: dict[str, object],
     index_elements: list[str],
 ) -> Insert:
@@ -158,7 +172,9 @@ class MappingRepo:
     async def get_identity_id(self, external_id: str) -> str | None:
         async with self._sessions() as session:
             result = await session.execute(
-                select(Identity.identity_id).where(Identity.external_id == external_id)
+                select(Identity.identity_id).where(
+                    Identity.external_id == external_id, Identity.deleted_at.is_(None)
+                )
             )
             return result.scalar_one_or_none()
 
@@ -179,6 +195,54 @@ class MappingRepo:
                     Identity.identity_id != identity_id,
                 )
                 .values(identity_id=identity_id)
+            )
+            # Re-creation after a soft delete revives the row (new Forward id).
+            await session.execute(
+                update(Identity)
+                .where(
+                    Identity.external_id == external_id,
+                    Identity.deleted_at.is_not(None),
+                )
+                .values(deleted_at=None, enabled=True)
+            )
+
+    async def all_identity_ids(self) -> list[str]:
+        async with self._sessions() as session:
+            result = await session.execute(
+                select(Identity.identity_id).where(Identity.deleted_at.is_(None))
+            )
+            return list(result.scalars())
+
+    async def set_identity_enabled(self, identity_id: str, enabled: bool) -> None:
+        async with self._sessions() as session, session.begin():
+            await session.execute(
+                update(Identity)
+                .where(Identity.identity_id == identity_id)
+                .values(enabled=enabled)
+            )
+
+    async def archive_identity_sessions(self, identity_id: str) -> None:
+        """Forward /clear archives the user's sessions; mirror it locally."""
+        async with self._sessions() as session, session.begin():
+            await session.execute(
+                update(Session)
+                .where(Session.identity_id == identity_id, Session.archived.is_(False))
+                .values(archived=True)
+            )
+
+    async def soft_delete_identity(self, identity_id: str) -> None:
+        """Forward DELETE keeps history; locally archive sessions + tombstone
+        the mapping in ONE txn so the next message re-creates the identity."""
+        async with self._sessions() as session, session.begin():
+            await session.execute(
+                update(Session)
+                .where(Session.identity_id == identity_id, Session.archived.is_(False))
+                .values(archived=True)
+            )
+            await session.execute(
+                update(Identity)
+                .where(Identity.identity_id == identity_id)
+                .values(deleted_at=_utcnow(), enabled=False)
             )
 
     async def get_active_session(self, conversation: str) -> Session | None:
@@ -285,7 +349,89 @@ class OutboxRepo:
 
 class LedgerRepo:
     """usage_ledger (append, event_id PK dedup) + session_usage snapshots.
-    Windowed reconciliation buckets recorded_at in Asia/Shanghai at query time."""
+
+    §08 usage accounting: span.model_request_end increments are summed after
+    deduplication by event ID; session.usage is cumulative, latest value used.
+    Windowed reconciliation buckets recorded_at in Asia/Shanghai at query time
+    (the caller converts the hour window to UTC before calling window_totals).
+    """
 
     def __init__(self, sessions: async_sessionmaker) -> None:
         self._sessions = sessions
+
+    async def record_increment(
+        self,
+        event_id: str,
+        identity_id: str,
+        session_id: str,
+        credits: Decimal,
+        recorded_at: datetime,
+    ) -> bool:
+        """Append one model-request increment; False = already recorded (dedup)."""
+        async with self._sessions() as session, session.begin():
+            stmt = _insert_ignore(
+                session,
+                UsageLedger,
+                {
+                    "event_id": event_id,
+                    "identity_id": identity_id,
+                    "session_id": session_id,
+                    "credits": credits,
+                    "recorded_at": recorded_at,
+                    "created_at": _utcnow(),
+                },
+                ["event_id"],
+            )
+            result = await session.execute(stmt)
+            return result.rowcount == 1
+
+    async def snapshot_session(
+        self, session_id: str, total_credits: Decimal, snapshot_at: datetime
+    ) -> None:
+        """Cumulative session.usage snapshot; an older snapshot never overwrites."""
+        now = _utcnow()
+        async with self._sessions() as session, session.begin():
+            stmt = _insert_ignore(
+                session,
+                SessionUsage,
+                {
+                    "session_id": session_id,
+                    "total_credits": total_credits,
+                    "snapshot_at": snapshot_at,
+                    "updated_at": now,
+                },
+                ["session_id"],
+            )
+            await session.execute(stmt)
+            await session.execute(
+                update(SessionUsage)
+                .where(
+                    SessionUsage.session_id == session_id,
+                    SessionUsage.snapshot_at <= snapshot_at,
+                )
+                .values(total_credits=total_credits, snapshot_at=snapshot_at, updated_at=now)
+            )
+
+    async def window_totals(self, start: datetime, end: datetime) -> dict[str, Decimal]:
+        """Ledger credits per Identity in [start, end) (UTC instants)."""
+        async with self._sessions() as session:
+            rows = (
+                await session.execute(
+                    select(UsageLedger.identity_id, func.sum(UsageLedger.credits))
+                    .where(UsageLedger.recorded_at >= start, UsageLedger.recorded_at < end)
+                    .group_by(UsageLedger.identity_id)
+                )
+            ).all()
+            return {identity_id: Decimal(str(total)) for identity_id, total in rows}
+
+    async def session_totals_by_identity(self) -> dict[str, Decimal]:
+        """Latest cumulative total_credits per Identity (snapshot cross-check)."""
+        async with self._sessions() as session:
+            rows = (
+                await session.execute(
+                    select(Session.identity_id, func.sum(SessionUsage.total_credits))
+                    .join(SessionUsage, SessionUsage.session_id == Session.session_id)
+                    .group_by(Session.identity_id)
+                )
+            ).all()
+            return {identity_id: Decimal(str(total)) for identity_id, total in rows}

@@ -1,0 +1,1 @@
+`uv run b3-backend` starts the process via the `b3-backend` console script defined in `pyproject.toml`; `pytest` runs unit tests with auto asyncio mode, while contract tests hitting real Qoder endpoints require `RUN_CONTRACT=1` and chaos tests require `RUN_CHAOS=1`. Migrations are managed with Alembic under `src/b3_backend/migrations/`.

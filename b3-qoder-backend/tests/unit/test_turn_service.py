@@ -2,6 +2,7 @@
 
 import json
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 
 import httpx
 import pytest
@@ -11,9 +12,11 @@ from sqlalchemy import select, update
 from b3_backend.admin.client import AdminClient
 from b3_backend.forward.client import ForwardClient, ForwardError
 from b3_backend.forward.turn import TurnService
+from b3_backend.obs.metrics import REGISTRY
 from b3_backend.store.models import Session
-from b3_backend.store.repos import CursorRepo, DedupRepo, MappingRepo, OutboxRepo
+from b3_backend.store.repos import CursorRepo, DedupRepo, LedgerRepo, MappingRepo, OutboxRepo
 from b3_backend.tools.business import BusinessClient
+from b3_backend.usage.recorder import UsageRecorder
 
 BASE = "https://api.qoder.com/api/v1/forward"
 
@@ -62,6 +65,7 @@ def _service(
     timeout: int = 5,
     business: BusinessClient | None = None,
     outbox: OutboxRepo | None = None,
+    usage: UsageRecorder | None = None,
 ) -> tuple[TurnService, MappingRepo]:
     tokens = FakeTokens()
     mapping = MappingRepo(session_maker)
@@ -83,6 +87,7 @@ def _service(
         settings,
         business=business,
         outbox=outbox,
+        usage=usage,
         retry_delays=(0.0, 0.0, 0.0),
     )
     return service, mapping
@@ -333,3 +338,67 @@ async def test_outreach_tool_sends_via_bound_callback_inside_turn(settings, sess
         if json.loads(call.request.content)["events"][0]["type"] == "user.custom_tool_result"
     ]
     assert json.loads(tool_posts[0]["content"][0]["text"]) == {"status": "sent"}
+
+
+async def test_usage_events_recorded_and_success_metrics(settings, session_maker):
+    mapping = MappingRepo(session_maker)
+    await mapping.save_identity("628120000111", "idn_1")
+    await mapping.save_session("sess_1", "idn_1", "conv_1")
+    ledger = LedgerRepo(session_maker)
+    success_before = REGISTRY.get_sample_value("b3_turns_total", {"outcome": "success"}) or 0
+    latency_before = REGISTRY.get_sample_value("b3_turn_duration_seconds_count") or 0
+    async with httpx.AsyncClient() as http, respx.mock:
+        _mock_turn_api(
+            "sess_1",
+            {
+                "id": "evt_span",
+                "type": "span.model_request_end",
+                "session_id": "sess_1",
+                "processed_at": "2026-12-02T03:15:00+00:00",
+                "model_usage": {"credits": 0.125},
+            },
+            {
+                "id": "evt_usage",
+                "type": "session.usage",
+                "session_id": "sess_1",
+                "processed_at": "2026-12-02T03:15:01+00:00",
+                "usage": {"total_credits": 0.13},
+            },
+            _agent_message("evt_a", "Done"),
+            _end_turn("evt_i"),
+        )
+        service, _ = _service(
+            http, settings, session_maker, usage=UsageRecorder(ledger)
+        )
+        reply = await service.run_turn(
+            external_id="628120000111", conversation="conv_1", text="Hi", message_id="m7"
+        )
+
+    assert reply == "Done"
+    start = datetime(2026, 12, 2, 3, 0, tzinfo=UTC)
+    totals = await ledger.window_totals(start, start + timedelta(hours=1))
+    assert totals == {"idn_1": Decimal("0.13")}  # 0.125 rounded half-up
+    assert await ledger.session_totals_by_identity() == {"idn_1": Decimal("0.13")}
+    assert REGISTRY.get_sample_value("b3_turns_total", {"outcome": "success"}) == success_before + 1
+    assert REGISTRY.get_sample_value("b3_turn_duration_seconds_count") == latency_before + 1
+
+
+async def test_timeout_counted_as_timeout_outcome(settings, session_maker):
+    before = REGISTRY.get_sample_value("b3_turns_total", {"outcome": "timeout"}) or 0
+    async with httpx.AsyncClient() as http, respx.mock:
+        respx.post(f"{BASE}/identities").mock(
+            return_value=httpx.Response(201, json={"id": "idn_1"})
+        )
+        respx.post(f"{BASE}/templates").mock(
+            return_value=httpx.Response(200, json={"id": "tmpl_1"})
+        )
+        respx.post(f"{BASE}/sessions").mock(
+            return_value=httpx.Response(201, json={"id": "sess_1"})
+        )
+        _mock_turn_api("sess_1", _agent_message("evt_a", "partial"))
+        service, _ = _service(http, settings, session_maker, timeout=0)
+        with pytest.raises(ForwardError, match="timed out"):
+            await service.run_turn(
+                external_id="628120000111", conversation="conv_1", text="Hi", message_id="m8"
+            )
+    assert REGISTRY.get_sample_value("b3_turns_total", {"outcome": "timeout"}) == before + 1

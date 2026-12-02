@@ -19,8 +19,11 @@ id are skipped by the SSE parser.
 import asyncio
 import contextlib
 import logging
+import time
 from datetime import UTC, datetime
 from uuid import uuid4
+
+import structlog
 
 from b3_backend.admin.client import AdminClient
 from b3_backend.config import Settings
@@ -28,11 +31,17 @@ from b3_backend.forward.client import ForwardClient, ForwardError
 from b3_backend.forward.events import AGENT_MESSAGE, SESSION_STATUS_IDLE, USER_MESSAGE, Event
 from b3_backend.forward.handlers import RequiresActionHandler
 from b3_backend.forward.sse import SseConsumer
+from b3_backend.obs.metrics import TURN_LATENCY, TURNS
 from b3_backend.store.repos import CursorRepo, DedupRepo, MappingRepo, OutboxRepo
 from b3_backend.tools.business import BusinessClient
 from b3_backend.tools.executor import CustomToolExecutor, Outreach, ToolContext
+from b3_backend.usage.recorder import UsageRecorder
 
 logger = logging.getLogger(__name__)
+
+
+class TurnTimeoutError(ForwardError):
+    """The turn exceeded forward_turn_timeout_seconds (metrics: timeout)."""
 
 
 class _ReplyCollector:
@@ -68,6 +77,7 @@ class TurnService:
         *,
         business: BusinessClient | None = None,
         outbox: OutboxRepo | None = None,
+        usage: UsageRecorder | None = None,
         retry_delays: tuple[float, ...] = (1.0, 2.0, 4.0),
     ) -> None:
         self._admin = admin
@@ -78,6 +88,7 @@ class TurnService:
         self._settings = settings
         self._business = business
         self._outbox = outbox
+        self._usage = usage
         self._retry_delays = retry_delays
         self._template_id: str | None = None
         self._template_lock = asyncio.Lock()
@@ -132,7 +143,41 @@ class TurnService:
         outreach, when bound, lets the agent send WhatsApp messages to THIS
         caller's conversation only (M3 send_whatsapp_message tool).
         """
+        started = time.perf_counter()
+        with structlog.contextvars.bound_contextvars(
+            external_id=external_id, conversation=conversation, message_id=message_id
+        ):
+            try:
+                reply = await self._run_turn(
+                    external_id=external_id,
+                    conversation=conversation,
+                    text=text,
+                    message_id=message_id,
+                    outreach=outreach,
+                )
+            except TurnTimeoutError:
+                TURNS.labels("timeout").inc()
+                raise
+            except Exception:
+                TURNS.labels("error").inc()
+                raise
+            finally:
+                structlog.contextvars.unbind_contextvars("identity_id", "session_id")
+            TURNS.labels("success").inc()
+            TURN_LATENCY.observe(time.perf_counter() - started)
+            return reply
+
+    async def _run_turn(
+        self,
+        *,
+        external_id: str,
+        conversation: str,
+        text: str,
+        message_id: str,
+        outreach: Outreach | None,
+    ) -> str:
         identity_id, session_id = await self._resolve(external_id, conversation)
+        structlog.contextvars.bind_contextvars(identity_id=identity_id, session_id=session_id)
         await self._forward.submit_event(
             identity_id,
             session_id,
@@ -158,6 +203,8 @@ class TurnService:
         async def handler(event: Event) -> None:
             await requires(event)
             collector.observe(event)
+            if self._usage is not None:
+                await self._usage.observe(event, identity_id)
 
         consumer = SseConsumer(
             self._forward, self._dedup, self._cursors, retry_delays=self._retry_delays
@@ -170,7 +217,7 @@ class TurnService:
                 collector.done.wait(), timeout=self._settings.forward_turn_timeout_seconds
             )
         except TimeoutError:
-            raise ForwardError(
+            raise TurnTimeoutError(
                 f"turn timed out after {self._settings.forward_turn_timeout_seconds}s "
                 f"(session {session_id})"
             ) from None

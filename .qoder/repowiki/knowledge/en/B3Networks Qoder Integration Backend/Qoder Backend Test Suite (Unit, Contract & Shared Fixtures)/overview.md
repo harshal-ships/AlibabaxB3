@@ -1,0 +1,1 @@
+Pytest suite for the Qoder backend covering unit tests with in-memory SQLite and mocked HTTP, plus opt-in contract tests that exercise real Qoder endpoints.

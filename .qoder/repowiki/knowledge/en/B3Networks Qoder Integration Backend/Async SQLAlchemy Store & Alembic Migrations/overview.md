@@ -1,0 +1,1 @@
+Async SQLAlchemy ORM layer (models + typed repository classes) plus Alembic migrations that persist identities, sessions, dedup/cursor/outbox/usage state for the backend.

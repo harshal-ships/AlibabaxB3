@@ -2,7 +2,15 @@
 
 <cite>
 **Referenced Files in This Document**
-- [B3Networks Qoder Integration Architecture.html](file://B3Networks%20Qoder%20Integration%20Architecture.html)
+- [app.py](file://b3-qoder-backend/src/b3_backend/app.py)
+- [admin.py](file://b3-qoder-backend/src/b3_backend/http_api/admin.py)
+- [auth.py](file://b3-qoder-backend/src/b3_backend/http_api/auth.py)
+- [server.py](file://b3-qoder-backend/src/b3_backend/mcp_bridge/server.py)
+- [mcp_auth.py](file://b3-qoder-backend/src/b3_backend/mcp_bridge/auth.py)
+- [business_tools.py](file://b3-qoder-backend/src/b3_backend/tools/business.py)
+- [sse_consumer.py](file://b3-qoder-backend/src/b3_backend/forward/sse.py)
+- [forward_client.py](file://b3-qoder-backend/src/b3_backend/forward/client.py)
+- [config.py](file://b3-qoder-backend/src/b3_backend/config.py)
 </cite>
 
 ## Table of Contents
@@ -15,400 +23,440 @@
 7. [Performance Considerations](#performance-considerations)
 8. [Troubleshooting Guide](#troubleshooting-guide)
 9. [Conclusion](#conclusion)
-10. [Appendices](#appendices)
 
 ## Introduction
-This document provides a comprehensive API reference for the B3Networks Qoder Integration, covering:
-- RESTful APIs for administrative functions (template management, identity administration, usage analytics)
-- Qoder Cloud Agents Forward API integration endpoints and authentication
-- WebSocket API specifications for real-time voice conversations and event streaming
-- AgentDuet SDK integration points (persistent-connection notifications; no webhooks)
-- Endpoint specifications with HTTP methods, URL patterns, headers, parameters, and response formats
-- Authentication requirements, rate limiting policies, and error codes
-- Practical client implementation examples and common integration patterns
+This document describes the B3 Networks Qoder Integration Backend interfaces exposed to administrators, agents, and MCP tool consumers. It covers:
+- HTTP REST endpoints for admin management under `/admin`.
+- Authentication mechanisms for admin routes and the MCP service.
+- The Model Context Protocol (MCP) interface for programmatic tool access with caller scoping.
+- Server-Sent Events (SSE) streaming behavior used by the integration pipeline.
+- Error handling patterns, security considerations, configuration, and operational guidance.
 
-The base URL for the Forward API is https://api.qoder.com/api/v1/forward.
+The backend is a FastAPI application that mounts:
+- An admin router guarded by a static bearer token.
+- A Streamable HTTP MCP service for business tools, optionally mounted at a configurable path.
 
 ## Project Structure
-The integration centers around the Forward API surface and a set of core resources: Templates, Identities, Identity Configs, Sessions, Events, Files, and Usage data. The Backend Server orchestrates message flows, compiles effective configurations, and relays events to clients. Realtime voice uses a separate WebSocket path under /realtime.
+The repository implements a single-process FastAPI application with these relevant layers:
+- Application composition and lifecycle: `app.py`
+- Admin HTTP API: `http_api/admin.py`, `http_api/auth.py`
+- MCP bridge: `mcp_bridge/server.py`, `mcp_bridge/auth.py`
+- Business tools client: `tools/business.py`
+- Forward integration (Qoder API): `forward/client.py`, `forward/sse.py`
+- Configuration: `config.py`
 
 ```mermaid
 graph TB
-subgraph "Client"
-AD["AgentDuet Channel Session"]
-end
-subgraph "Backend Server"
-FS["Forward Client"]
-CFG["Config Compiler<br/>Template + Identity Config"]
-AUD["Usage & Audit"]
-end
-subgraph "Forward API"
-G["API Gateway<br/>/api/v1/forward"]
-R["Realtime<br/>/api/v1/forward/realtime"]
-end
-subgraph "Cloud Agents"
-L["Managed Execution"]
-end
-AD --> FS
-FS --> G
-G --> L
-FS --> CFG
-FS --> AUD
-FS --> R
+Client["Admin / MCP Clients"] --> App["FastAPI App<br/>app.py"]
+App --> AdminRouter["/admin Router<br/>http_api/admin.py"]
+App --> McpApp["MCP Streamable HTTP<br/>mcp_bridge/server.py"]
+AdminRouter --> AdminAuth["Bearer Guard<br/>http_api/auth.py"]
+McpApp --> McpAuth["MCP Bearer + Scope<br/>mcp_bridge/auth.py"]
+McpApp --> Tools["Business Tools<br/>tools/business.py"]
+AdminRouter --> AdminClient["AdminClient<br/>admin/client.py"]
+App --> ForwardClient["ForwardClient<br/>forward/client.py"]
+App --> SSEConsumer["SSE Consumer<br/>forward/sse.py"]
+App --> Config["Settings<br/>config.py"]
 ```
 
 **Diagram sources**
-- [B3Networks Qoder Integration Architecture.html:136-195](file://B3Networks%20Qoder%20Integration%20Architecture.html#L136-L195)
-- [B3Networks Qoder Integration Architecture.html:195-201](file://B3Networks%20Qoder%20Integration%20Architecture.html#L195-L201)
+- [app.py:39-62](file://b3-qoder-backend/src/b3_backend/app.py#L39-L62)
+- [admin.py:20-78](file://b3-qoder-backend/src/b3_backend/http_api/admin.py#L20-L78)
+- [auth.py:11-42](file://b3-qoder-backend/src/b3_backend/http_api/auth.py#L11-L42)
+- [server.py:47-116](file://b3-qoder-backend/src/b3_backend/mcp_bridge/server.py#L47-L116)
+- [mcp_auth.py:31-101](file://b3-qoder-backend/src/b3_backend/mcp_bridge/auth.py#L31-L101)
+- [business_tools.py:20-62](file://b3-qoder-backend/src/b3_backend/tools/business.py#L20-L62)
+- [forward_client.py:76-244](file://b3-qoder-backend/src/b3_backend/forward/client.py#L76-L244)
+- [sse_consumer.py:55-129](file://b3-qoder-backend/src/b3_backend/forward/sse.py#L55-L129)
+- [config.py:8-47](file://b3-qoder-backend/src/b3_backend/config.py#L8-L47)
 
 **Section sources**
-- [B3Networks Qoder Integration Architecture.html:136-195](file://B3Networks%20Qoder%20Integration%20Architecture.html#L136-L195)
+- [app.py:39-62](file://b3-qoder-backend/src/b3_backend/app.py#L39-L62)
+- [config.py:8-47](file://b3-qoder-backend/src/b3_backend/config.py#L8-L47)
 
 ## Core Components
-- Template: Baseline assistant configuration (model, tools, MCP servers, skills, files, environment).
-- Identity: Long-lived representation of an end user; created from external_id on first contact.
-- Identity Config: Per-user overrides for system prompt, model, tools/toolsets, MCP servers, skills, files, vaults, and environment variables.
-- Session: One text conversation with a budget and lifecycle; reused across turns until archived.
-- Event: Messages, tool calls, status changes; SSE resume cursor via event id.
-- File: Documents bound to Template, Identity Config, or Session.
-- Usage: Credits and tokens accounting per request, session, identity, template, and account.
-
-Key identifiers:
-- tmpl_… Template
-- idn_… Identity
-- sess_… Session
-- conv_… Voice conversation
-- evt_… Event
-- file_… File
+- Admin REST API (`/admin/*`)
+  - Template bootstrap
+  - Identity ensure
+  - File upload
+- MCP Bridge
+  - Streamable HTTP MCP server
+  - Caller-scoped tools: order lookup, knowledge base search
+- Forward Integration
+  - Qoder session/event APIs via `ForwardClient`
+  - SSE consumer with crash-safe replay and cursor management
+- Security
+  - Admin bearer guard
+  - MCP bearer auth with workspace vs identity scopes
+- Configuration
+  - Environment-driven settings for tokens, hosts, timeouts, and feature toggles
 
 **Section sources**
-- [B3Networks Qoder Integration Architecture.html:136-195](file://B3Networks%20Qoder%20Integration%20Architecture.html#L136-L195)
+- [admin.py:20-78](file://b3-qoder-backend/src/b3_backend/http_api/admin.py#L20-L78)
+- [server.py:47-116](file://b3-qoder-backend/src/b3_backend/mcp_bridge/server.py#L47-L116)
+- [forward_client.py:76-244](file://b3-qoder-backend/src/b3_backend/forward/client.py#L76-L244)
+- [sse_consumer.py:55-129](file://b3-qoder-backend/src/b3_backend/forward/sse.py#L55-L129)
+- [auth.py:11-42](file://b3-qoder-backend/src/b3_backend/http_api/auth.py#L11-L42)
+- [mcp_auth.py:31-101](file://b3-qoder-backend/src/b3_backend/mcp_bridge/auth.py#L31-L101)
 
 ## Architecture Overview
-The Forward API exposes REST endpoints for resource management and event-driven communication. A typical turn involves:
-- Creating or resolving an Identity
-- Creating a Session
-- Submitting a user.message event
-- Streaming agent responses and tool results over SSE
-- Accounting usage via span.model_request_end and session.usage
+The backend composes services at startup:
+- Creates shared HTTP client, token manager, repositories, and clients.
+- Mounts the MCP app when business API is configured.
+- Includes the admin router with bearer dependency.
+- Runs HTTP server and telecom integration concurrently.
 
 ```mermaid
 sequenceDiagram
-participant AD as "AgentDuet"
-participant BE as "Backend Server"
-participant GW as "Forward API Gateway"
-participant CA as "Cloud Agents"
-AD->>BE : Inbound message
-BE->>BE : Resolve identity_id (or POST /identities)
-BE->>GW : POST /sessions (template_id, identity_id, budget)
-GW-->>BE : 201 {id : sess_...}
-BE->>GW : POST /sessions/{id}/events (user.message)
-GW-->>BE : 200 {data[0].id}
-BE->>GW : GET /sessions/{id}/events/stream (Last-Event-ID)
-GW-->>BE : SSE frames (status_running, tool_use/result, agent.message, usage)
-BE-->>AD : Reply forwarded
+participant Proc as "Process"
+participant App as "FastAPI App"
+participant Admin as "/admin Router"
+participant MCP as "MCP App"
+participant Q as "Qoder Forward API"
+Proc->>App : build_app()
+App->>MCP : mount(mcp_mount_path)
+App->>Admin : include_router(dependencies=[require_bearer])
+Admin->>Q : AdminClient calls (/templates, /identities)
+MCP->>Q : Business tools call internal APIs
+Note over App,Q : Shared httpx client; token refresh on 401
 ```
 
 **Diagram sources**
-- [B3Networks Qoder Integration Architecture.html:136-195](file://B3Networks%20Qoder%20Integration%20Architecture.html#L136-L195)
-
-**Section sources**
-- [B3Networks Qoder Integration Architecture.html:136-195](file://B3Networks%20Qoder%20Integration%20Architecture.html#L136-L195)
+- [app.py:72-175](file://b3-qoder-backend/src/b3_backend/app.py#L72-L175)
+- [admin.py:20-78](file://b3-qoder-backend/src/b3_backend/http_api/admin.py#L20-L78)
+- [server.py:84-116](file://b3-qoder-backend/src/b3_backend/mcp_bridge/server.py#L84-L116)
 
 ## Detailed Component Analysis
 
-### Administrative REST APIs
+### Admin REST API
+Base path: `/admin`
+Authentication: Static bearer token validated against `ADMIN_API_TOKEN`.
 
-#### Base URL and Conventions
-- Base URL: https://api.qoder.com/api/v1/forward
-- Write requests accept Idempotency-Key header for safe retries.
-- Python SDK: qca-sdk; import Forward from qca; pin version in dependencies.
+Endpoints:
+- POST `/admin/templates/bootstrap`
+  - Purpose: Ensure a template exists using configured environment/model/template name.
+  - Request body: None.
+  - Success response: `{ "template_id": "<string>" }`
+  - Errors:
+    - 400: Missing required configuration (`QODER_ENVIRONMENT_ID`, `QODER_MODEL`).
+    - 502: Admin client error from upstream.
+- POST `/admin/identities`
+  - Purpose: Ensure an identity exists and return its ID.
+  - Request body:
+    - `external_id`: string (required)
+    - `name`: string (optional)
+    - `metadata`: object (optional)
+  - Success response: `{ "identity_id": "<string>" }`
+  - Errors:
+    - 502: Admin client error from upstream.
+- POST `/admin/files`
+  - Purpose: Upload a file under an identity and receive a file ID.
+  - Content type: `multipart/form-data`
+  - Form fields:
+    - `identity_id`: string (required)
+    - `file`: binary file (required)
+    - `name`: string (optional; filename fallback)
+  - Size limit: 500 MiB enforced.
+  - Success response: `{ "file_id": "<string>" }`
+  - Errors:
+    - 503: File upload not configured.
+    - 413: File exceeds size limit.
+    - 502: Upstream upload error.
 
-#### Template Management
-- POST /environments
-  - Purpose: Create environment referenced by templates via environment_id.
-  - Auth: Administrator SAT.
-  - Request body: Environment definition (as per platform schema).
-  - Response: 201 Created with environment object.
-- POST /templates
-  - Purpose: Create a new Template baseline.
-  - Auth: Administrator SAT.
-  - Request body: Template definition including model, tools, MCP servers, skills, files, environment_id.
-  - Response: 201 Created with template_id.
+Authentication details:
+- Header: `Authorization: Bearer <ADMIN_API_TOKEN>`
+- Constant-time comparison prevents timing attacks.
+- If missing or invalid: 401 Unauthorized.
 
-#### Identity Administration
-- POST /identities
-  - Purpose: Create Identity from external_id on first user contact.
-  - Auth: Administrator SAT.
-  - Request body: external_id, name (optional).
-  - Response: 201 Created with idn_…. Duplicate external_id returns 409.
-- POST /identities/{identity_id}/templates/{template_id}/config
-  - Purpose: Create or update Identity Config override.
-  - Auth: Administrator SAT.
-  - Request fields: system (append/replace), model, tools, toolsets, mcp_servers, skills, files, vaults, environment_variables, enabled.
-  - Behavior: Omitted fields keep current value; null restores inheritance; applies to new sessions and next turn of existing sessions.
-  - Response: 200/201 with updated config.
-- POST /identities/{identity_id}/service_account_tokens
-  - Purpose: Issue Identity Service Account Token (SAT).
-  - Auth: Administrator SAT.
-  - Response: auth_token_id, service_account_id, credential_id, metadata (optional purpose).
-- POST /identities/{id}/disable
-  - Purpose: Disable Identity; new execution requests return 409 identity_disabled; accepted executions complete normally.
-  - Auth: Administrator SAT.
-  - Response: 200 Updated.
-- POST /identities/{id}/clear
-  - Purpose: Archive Identity Configs, Sessions, Vaults; delete files; Identity remains.
-  - Auth: Administrator SAT.
-  - Response: 200 Cleared.
-- DELETE /identities/{id}
-  - Purpose: Delete Identity; historical Sessions, events, audit records remain.
-  - Auth: Administrator SAT.
-  - Response: 200 Deleted.
-- POST /service_account_tokens/{auth_token_id}/revoke
-  - Purpose: Revoke Identity SAT immediately.
-  - Auth: Administrator SAT.
-  - Request body: reason (optional).
-  - Response: 200 Revoked.
+Example request/response references:
+- Bootstrap template: see [admin.py:25-40](file://b3-qoder-backend/src/b3_backend/http_api/admin.py#L25-L40)
+- Ensure identity: see [admin.py:42-50](file://b3-qoder-backend/src/b3_backend/http_api/admin.py#L42-L50)
+- Upload file: see [admin.py:52-76](file://b3-qoder-backend/src/b3_backend/http_api/admin.py#L52-L76)
+- Bearer guard: see [auth.py:11-25](file://b3-qoder-backend/src/b3_backend/http_api/auth.py#L11-L25)
 
-#### Session Management
-- POST /sessions
-  - Purpose: Create a new Session from template_id and identity_id.
-  - Auth: Administrator SAT or Identity SAT depending on context.
-  - Request body: template_id, identity_id, budget (optional), metadata (optional).
-  - Response: 201 Created with sess_… and initial status idle.
-- POST /sessions/{id}
-  - Purpose: Update Session budget, model, metadata.
-  - Auth: Administrator SAT or Identity SAT.
-  - Request body: budget (optional), model (optional), metadata (optional).
-  - Response: 200 Updated.
-
-#### Event Submission and Streaming
-- POST /sessions/{id}/events
-  - Purpose: Submit user.message, user.custom_tool_result, user.tool_confirmation, user.define_outcome.
-  - Auth: Administrator SAT or Identity SAT.
-  - Request body: events array; first event type must be user.message for turn start.
-  - Response: 200 with data[0].id used as Last-Event-ID for stream resume.
-- GET /sessions/{id}/events/stream
-  - Purpose: SSE event stream for live observability.
-  - Headers: Last-Event-ID (for resume), query param event_deltas[]=agent.message (subscribe to reply deltas).
-  - Events include: session.status_running/idle, agent.tool_use/result, agent.mcp_tool_use/result, agent.custom_tool_use, span.model_request_end, agent.message, session.usage.
-  - Notes: Each frame carries session_id; server pushes events after Last-Event-ID; missing events can be fetched via event list endpoint.
-- GET /sessions/{id}/events
-  - Purpose: Event history with pagination up to 100 events per page; filterable by event type and ordered.
-  - Auth: Administrator SAT or Identity SAT.
-  - Response: Paginated list of events with id, type, session_id, processed_at, and payload.
-
-#### File Upload and Binding
-- POST /files
-  - Purpose: Upload documents up to 500 MiB; multipart upload.
-  - Auth: Administrator SAT or Identity SAT.
-  - Response: file_… identifier.
-- Binding Levels
-  - Template: files map mounted at /data/workspace/<file-name>.
-  - Identity Config: identity_config.files with inherited files switchable.
-  - Session: resources array with type "file" and file_id, mounted at /data/workspace/<file-name>.
-
-#### Usage Analytics
-- GET /usage/templates
-  - Purpose: Aggregated usage by Template (active Identities, Session count, active seconds, Credits).
-  - Auth: Administrator SAT.
-  - Query params: time window up to 744 hours; hourly aggregation after minute 5 of following hour; Beijing time alignment.
-  - Response: Hourly aggregates with Credits kept to 2 decimal places.
-- GET /usage/identities
-  - Purpose: Aggregated usage by Identity (Session count, active seconds, Credits).
-  - Auth: Administrator SAT.
-  - Query params: identity_ids filter; time window constraints apply.
-  - Response: Hourly aggregates.
-- GET /identities/stats
-  - Purpose: Account-level stats (total Identities, active in last 7 days, Templates, Sessions).
-  - Auth: Administrator SAT.
-  - Response: Current values.
-
-#### Realtime Voice Conversations (Beta)
-- POST /realtime/conversations
-  - Purpose: Create a voice conversation linked to identity_id and template_id.
-  - Auth: Administrator SAT or Identity SAT.
-  - Request body: identity_id, template_id, Idempotency-Key header required; optional config.audio.output.voice selection.
-  - Response: 201 Created with conv_… and status ready.
-- GET /realtime?conversation_id=conv_…
-  - Purpose: Establish WebSocket connection for bidirectional audio and control events.
-  - Auth: Authorization: Bearer <Identity SAT>.
-  - Connection lifetime: Up to 60 minutes.
-  - Events:
-    - voice.ready: input_audio and output_audio capabilities.
-    - audio.append: PCM16, 16 kHz, mono, Base64-encoded caller speech.
-    - transcript.delta/final: role and text for caller speech and assistant replies.
-    - work.accepted/running/progress/milestone/completed/failed: background work lifecycle.
-    - audio.delta/done: PCM16, 24 kHz, mono, Base64-encoded spoken reply.
-    - playback.started/ended/cancelled: playback receipts.
-    - interrupt: interruption signal.
-    - connection.close: close handshake with request_id; server responds with connection.closed carrying outcome.
-
-#### Administrator SAT Issuance
-- POST openapi.qoder.sh/api/v1/serviceToken/exchange
-  - Purpose: Exchange credentials for Administrator SAT.
-  - Auth: External exchange mechanism.
-  - Response: Administrator token for subsequent admin operations.
+Error codes summary:
+- 400: Misconfiguration during template bootstrap.
+- 401: Unauthorized (missing/invalid bearer).
+- 413: Payload too large (file upload).
+- 502: Bad gateway (upstream admin errors).
+- 503: Service unavailable (feature not configured).
 
 **Section sources**
-- [B3Networks Qoder Integration Architecture.html:136-195](file://B3Networks%20Qoder%20Integration%20Architecture.html#L136-L195)
-- [B3Networks Qoder Integration Architecture.html:195-201](file://B3Networks%20Qoder%20Integration%20Architecture.html#L195-L201)
-- [B3Networks Qoder Integration Architecture.html:195-201](file://B3Networks%20Qoder%20Integration%20Architecture.html#L195-L201)
+- [admin.py:20-78](file://b3-qoder-backend/src/b3_backend/http_api/admin.py#L20-L78)
+- [auth.py:11-25](file://b3-qoder-backend/src/b3_backend/http_api/auth.py#L11-L25)
 
-### Authentication Methods
+### Authentication for Admin Routes
+Mechanism:
+- Route-level dependency `require_bearer` validates `Authorization: Bearer <token>`.
+- Token value comes from settings `admin_api_token`.
+- Comparison uses constant-time HMAC compare.
 
-- Administrator SAT
-  - Used for administrative endpoints (templates, identities, usage).
-  - Obtained via POST openapi.qoder.sh/api/v1/serviceToken/exchange.
-- Identity SAT
-  - Used for session and event operations on behalf of an Identity.
-  - Issued via POST /identities/{identity_id}/service_account_tokens.
-  - Stored and cached per Identity; renewed before expiry.
-- Header Requirements
-  - Authorization: Bearer <token> for authenticated endpoints.
-  - Idempotency-Key: Required for write requests to ensure safe retries.
-- Credential Handling
-  - SA Key stored in secrets store; Backend Server reloads on rotation.
-  - Vault credentials support static_bearer and mcp_oauth types.
+Behavior:
+- Invalid or missing header returns 401.
+- No default token; settings validation enforces minimum length.
+
+ASGI wrapper:
+- `BearerAuthASGI` provides equivalent protection for mounted sub-applications where route dependencies are bypassed.
 
 **Section sources**
-- [B3Networks Qoder Integration Architecture.html:136-195](file://B3Networks%20Qoder%20Integration%20Architecture.html#L136-L195)
+- [auth.py:11-42](file://b3-qoder-backend/src/b3_backend/http_api/auth.py#L11-L42)
+- [config.py:59-64](file://b3-qoder-backend/src/b3_backend/config.py#L59-L64)
 
-### Error Codes and Retry Policies
+### Model Context Protocol (MCP) Interface
+Overview:
+- Streamable HTTP MCP server exposing business tools.
+- Mounted at configurable path (default `/mcp`).
+- Authenticated via bearer tokens resolved to caller scope:
+  - Workspace token: shared service scope; tools require explicit `customer_id`.
+  - Identity token: per-user scope; `customer_id` must match the bound external ID.
 
-- Common Errors
-  - 400: Budget exceeded; new execution requests rejected until limit raised.
-  - 409: Duplicate external_id on Identity creation; or identity_disabled when executing against disabled Identity.
-  - 429: Rate limited; retry with backoff.
-  - 5xx: Server errors; retry with backoff.
-- Retry Policy
-  - 429 and 5xx are retried with exponential backoff: 1, 2, 4 seconds, up to 3 times.
-  - Retried write requests reuse the same Idempotency-Key.
-- Stream Recovery
-  - Use Last-Event-ID to resume SSE; fetch missing events via event list endpoint; process each event ID once.
+Connection protocol:
+- Streamable HTTP over standard HTTP with JSON responses.
+- Stateless HTTP mode enabled; each request runs in its own task context.
+- Optional DNS rebinding protection and allowed hosts/origins via transport security settings.
 
-**Section sources**
-- [B3Networks Qoder Integration Architecture.html:136-195](file://B3Networks%20Qoder%20Integration%20Architecture.html#L136-L195)
+Authentication:
+- Bearer token presented as `Authorization: Bearer <token>`.
+- Tokens resolved by `TokenRegistry`:
+  - Workspace token: recognized if matches configured workspace token.
+  - Identity tokens: map token to `external_id`; one per end user.
+- On success, sets authenticated user context for tools via `get_access_token()`.
 
-### Data Models and Schemas
+Tools:
+- `lookup_order(order_id, customer_id?)`
+  - For identity callers: `customer_id` must be omitted or equal to bound external ID.
+  - For workspace callers: `customer_id` is required.
+  - Returns order data scoped to the caller.
+- `search_kb(query, customer_id?)`
+  - Same scoping rules as `lookup_order`.
+  - Searches permissioned knowledge base for the caller.
 
-- Template
-  - Fields: model, tools (up to 128), MCP servers (up to 20), skills, files, environment_id.
-- Identity
-  - Fields: external_id (unique per account), name (optional).
-- Identity Config
-  - Fields: system (append/replace), model, tools, toolsets, mcp_servers, skills, files, vaults, environment_variables, enabled.
-- Session
-  - Fields: id (sess_…), template_id, identity_id, budget (adjustable), metadata, status (idle/running/rescheduling/terminated), stop_reason.type (end_turn/requires_action).
-- Event
-  - Fields: id (evt_…), type, session_id, processed_at, payload specific to event type.
-- File
-  - Fields: id (file_…), binding scope (Template/Identity/Session), mount path /data/workspace/<file-name>.
-- Usage
-  - Fields: model_credits, sandbox_runtime_credits, total_credits; aggregated hourly.
+Error mapping:
+- Permission issues raise tool errors with `permission_denied` prefix.
+- Other business errors surface as tool errors.
 
-**Section sources**
-- [B3Networks Qoder Integration Architecture.html:136-195](file://B3Networks%20Qoder%20Integration%20Architecture.html#L136-L195)
+Example usage references:
+- Server construction and tools: [server.py:47-81](file://b3-qoder-backend/src/b3_backend/mcp_bridge/server.py#L47-L81)
+- App builder and security: [server.py:84-116](file://b3-qoder-backend/src/b3_backend/mcp_bridge/server.py#L84-L116)
+- Token registry and ASGI guard: [mcp_auth.py:31-101](file://b3-qoder-backend/src/b3_backend/mcp_bridge/auth.py#L31-L101)
+- Business client implementation: [business_tools.py:20-62](file://b3-qoder-backend/src/b3_backend/tools/business.py#L20-L62)
 
-### AgentDuet SDK Integration Points
-
-- Channel Session
-  - AgentDuet initiates inbound messages to Backend Server; Backend Server manages Identity and Session lifecycle.
-- Custom Tools
-  - Executed by Backend Server through AgentDuet SDK; deduplicated by tool call event ID to ensure one business action per call.
-- Turn-Resume Signals
-  - For requires_action, Backend Server expects user.custom_tool_result or user.tool_confirmation to continue the turn.
-- Message Delivery and Call Control
-  - AgentDuet session actions (message delivery, session start, call end) are exposed as custom tools executed by Backend Server using AgentDuet API key.
-
-**Section sources**
-- [B3Networks Qoder Integration Architecture.html:136-195](file://B3Networks%20Qoder%20Integration%20Architecture.html#L136-L195)
-
-### Tool Integration Patterns
-
-- Built-in Tools
-  - Execute in Qoder sandbox; permission policy: always_allow/always_ask/always_deny.
-- MCP Services
-  - Declared via mcp_servers with type http; credentials via Vault (static_bearer or mcp_oauth); called directly by Cloud Agents.
-- Custom Tools
-  - Executed by Backend Server; use AgentDuet SDK for session actions; deduplicated by tool call event ID.
-
-**Section sources**
-- [B3Networks Qoder Integration Architecture.html:136-195](file://B3Networks%20Qoder%20Integration%20Architecture.html#L136-L195)
-
-## Dependency Analysis
-
+Scoping flow:
 ```mermaid
-graph LR
-TPL["Template"] --> IC["Identity Config"]
-IC --> EFF["Effective Config"]
-EFF --> SES["Session"]
-SES --> EVT["Event"]
-SES --> USG["Usage"]
-F["File"] --> TPL
-F --> IC
-F --> SES
+flowchart TD
+Start(["MCP Tool Call"]) --> GetCtx["Resolve Access Token Claims"]
+GetCtx --> Kind{"Caller Kind"}
+Kind --> |identity| CheckBound["Validate customer_id matches external_id"]
+CheckBound --> ValidBound{"Match?"}
+ValidBound --> |No| ErrMismatch["ToolError: mismatch"]
+ValidBound --> |Yes| UseBound["Use bound external_id"]
+Kind --> |workspace| RequireCid["Require explicit customer_id"]
+RequireCid --> HasCid{"customer_id provided?"}
+HasCid --> |No| ErrMissing["ToolError: missing customer_id"]
+HasCid --> |Yes| UseExplicit["Use provided customer_id"]
+UseBound --> CallBiz["Call Business Client"]
+UseExplicit --> CallBiz
+CallBiz --> End(["Return Result or ToolError"])
 ```
 
 **Diagram sources**
-- [B3Networks Qoder Integration Architecture.html:136-195](file://B3Networks%20Qoder%20Integration%20Architecture.html#L136-L195)
+- [server.py:28-44](file://b3-qoder-backend/src/b3_backend/mcp_bridge/server.py#L28-L44)
+- [mcp_auth.py:50-63](file://b3-qoder-backend/src/b3_backend/mcp_bridge/auth.py#L50-L63)
 
 **Section sources**
-- [B3Networks Qoder Integration Architecture.html:136-195](file://B3Networks%20Qoder%20Integration%20Architecture.html#L136-L195)
+- [server.py:47-116](file://b3-qoder-backend/src/b3_backend/mcp_bridge/server.py#L47-L116)
+- [mcp_auth.py:31-101](file://b3-qoder-backend/src/b3_backend/mcp_bridge/auth.py#L31-L101)
+- [business_tools.py:20-62](file://b3-qoder-backend/src/b3_backend/tools/business.py#L20-L62)
+
+### Server-Sent Events (SSE) Streaming
+Purpose:
+- Consumes event streams from the Qoder Forward API for real-time conversation responses.
+- Provides crash-safe processing with deduplication and cursor advancement.
+
+Protocol:
+- Uses SSE stream endpoint with optional `Last-Event-ID` for resumption.
+- Subscribes to agent message deltas via query parameter `event_deltas[]=agent.message`.
+
+Processing model:
+- Deduplication: claims event IDs before processing; releases on failure to allow immediate retry.
+- Cursor management: advances monotonically using CAS; never rewinds.
+- Recovery:
+  - Premature EOF reconnects with stored cursor and gap-fills via history endpoint.
+  - 401 triggers SAT refresh and reconnect.
+  - Transport errors trigger bounded backoff retries.
+
+Event format:
+- Each SSE frame contains JSON with at least `id`; optional `type`, `session_id`, `processed_at`, and arbitrary `data`.
+
+Operational notes:
+- One consumer task per active session.
+- Graceful stop finishes in-flight events then exits loop.
+
+References:
+- SSE consumer class and logic: [sse_consumer.py:55-129](file://b3-qoder-backend/src/b3_backend/forward/sse.py#L55-L129)
+- Forward client SSE stream method: [forward_client.py:230-244](file://b3-qoder-backend/src/b3_backend/forward/client.py#L230-L244)
+
+**Section sources**
+- [sse_consumer.py:55-129](file://b3-qoder-backend/src/b3_backend/forward/sse.py#L55-L129)
+- [forward_client.py:230-244](file://b3-qoder-backend/src/b3_backend/forward/client.py#L230-L244)
+
+### Forward Integration (Qoder API)
+Responsibilities:
+- Session creation, event submission, file upload, event listing, and SSE streaming.
+- Retries and error classification for robustness.
+
+Key behaviors:
+- Retries 429/5xx with exponential backoff (1s, 2s, 4s), up to three attempts, preserving idempotency keys.
+- On 401, invalidates identity token and retries once.
+- Specialized exceptions:
+  - `SessionBusyError` for 409 while processing.
+  - `IdentityDisabledError` for terminal 409 identity_disabled.
+  - `BudgetExceededError` for budget-related 400 errors.
+
+API contract highlights:
+- Base path: `/api/v1/forward`
+- Create session: `POST /sessions`
+- Submit events: `POST /sessions/{id}/events`
+- List events: `GET /sessions/{id}/events`
+- Stream events: `GET /sessions/{id}/events/stream`
+- Upload file: `POST /files`
+
+References:
+- Forward client implementation: [forward_client.py:76-244](file://b3-qoder-backend/src/b3_backend/forward/client.py#L76-L244)
+
+**Section sources**
+- [forward_client.py:76-244](file://b3-qoder-backend/src/b3_backend/forward/client.py#L76-L244)
+
+### WebSocket APIs
+There is no WebSocket API in this codebase. Real-time communication is implemented via SSE for downstream event consumption and Streamable HTTP for MCP tool calls.
+
+[No sources needed since this section clarifies absence of WebSocket]
+
+## Dependency Analysis
+High-level component relationships:
+
+```mermaid
+classDiagram
+class FastAPI_App {
++build_app()
++lifespan()
+}
+class AdminRouter {
++bootstrap_template()
++ensure_identity()
++upload_file()
+}
+class BearerGuard {
++require_bearer()
++BearerAuthASGI()
+}
+class McpServer {
++build_server()
++build_mcp_app()
+}
+class McpAuth {
++TokenRegistry()
++McpAuthASGI()
+}
+class BusinessClient {
++lookup_order()
++search_kb()
+}
+class ForwardClient {
++create_session()
++submit_event()
++list_events()
++stream()
++upload_file()
+}
+class SseConsumer {
++run()
++_process()
+}
+FastAPI_App --> AdminRouter : "includes"
+AdminRouter --> BearerGuard : "depends on"
+FastAPI_App --> McpServer : "mounts"
+McpServer --> McpAuth : "wraps"
+McpServer --> BusinessClient : "calls"
+FastAPI_App --> ForwardClient : "uses"
+FastAPI_App --> SseConsumer : "consumes"
+```
+
+**Diagram sources**
+- [app.py:39-62](file://b3-qoder-backend/src/b3_backend/app.py#L39-L62)
+- [admin.py:20-78](file://b3-qoder-backend/src/b3_backend/http_api/admin.py#L20-L78)
+- [auth.py:11-42](file://b3-qoder-backend/src/b3_backend/http_api/auth.py#L11-L42)
+- [server.py:47-116](file://b3-qoder-backend/src/b3_backend/mcp_bridge/server.py#L47-L116)
+- [mcp_auth.py:31-101](file://b3-qoder-backend/src/b3_backend/mcp_bridge/auth.py#L31-L101)
+- [business_tools.py:20-62](file://b3-qoder-backend/src/b3_backend/tools/business.py#L20-L62)
+- [forward_client.py:76-244](file://b3-qoder-backend/src/b3_backend/forward/client.py#L76-L244)
+- [sse_consumer.py:55-129](file://b3-qoder-backend/src/b3_backend/forward/sse.py#L55-L129)
+
+**Section sources**
+- [app.py:39-62](file://b3-qoder-backend/src/b3_backend/app.py#L39-L62)
+- [admin.py:20-78](file://b3-qoder-backend/src/b3_backend/http_api/admin.py#L20-L78)
+- [server.py:47-116](file://b3-qoder-backend/src/b3_backend/mcp_bridge/server.py#L47-L116)
+- [mcp_auth.py:31-101](file://b3-qoder-backend/src/b3_backend/mcp_bridge/auth.py#L31-L101)
+- [forward_client.py:76-244](file://b3-qoder-backend/src/b3_backend/forward/client.py#L76-L244)
+- [sse_consumer.py:55-129](file://b3-qoder-backend/src/b3_backend/forward/sse.py#L55-L129)
 
 ## Performance Considerations
-- Request Size: Up to 4 MB per request; larger content should be uploaded via file endpoint and bound to Session.
-- Concurrency: Sessions run in parallel; Backend Server maintains a serial queue per Session to enforce message order within a turn.
-- First Reply Time: Measured between user.message and first agent.message; varies with model, context length, and tool use.
-- Aggregation: Usage is compiled hourly and kept to 2 decimal places; actual consumption depends on model and context.
+- Shared HTTP client: The application constructs a single `httpx.AsyncClient` reused across admin, forward, and business integrations to reduce connection overhead.
+- Retry policies: Both admin and forward clients implement bounded exponential backoff for transient failures (429/5xx).
+- SSE resilience: The SSE consumer uses deduplication and monotonic cursors to avoid duplicate processing and enable fast recovery after failures.
+- Stateless MCP: MCP requests run statelessly per request, simplifying scaling but requiring proper token scoping per call.
 
-**Section sources**
-- [B3Networks Qoder Integration Architecture.html:136-195](file://B3Networks%20Qoder%20Integration%20Architecture.html#L136-L195)
+Recommendations:
+- Tune retry delays and timeouts based on upstream latency characteristics.
+- Monitor SSE reconnection rates and dedup release counts to detect handler instability.
+- Keep MCP allowed hosts minimal to reduce attack surface and improve DNS-rebinding protection.
+
+[No sources needed since this section provides general guidance]
 
 ## Troubleshooting Guide
-
-- Duplicate external_id
-  - Symptom: 409 on Identity creation.
-  - Resolution: Ensure unique external_id per account; check existing Identities.
-- Disabled Identity
-  - Symptom: 409 identity_disabled on execution.
-  - Resolution: Enable Identity via POST /identities/{id}/enable; verify SAT validity.
-- Budget Exceeded
-  - Symptom: 400 on new execution requests.
-  - Resolution: Increase Session budget via POST /sessions/{id}; running execution completes normally.
-- Stream Disconnections
-  - Symptom: Missing events in SSE stream.
-  - Resolution: Resume with Last-Event-ID; fetch missing events via GET /sessions/{id}/events; process each event ID once.
-- Tool Callback Idempotency
-  - Symptom: Duplicate business actions.
-  - Resolution: Deduplicate by tool call event ID; ensure backend processes each ID once.
+Common issues and resolutions:
+- Admin 401 Unauthorized
+  - Cause: Missing or incorrect `Authorization: Bearer <ADMIN_API_TOKEN>`.
+  - Resolution: Verify token matches `ADMIN_API_TOKEN` and use constant-time comparison semantics.
+  - References: [auth.py:11-25](file://b3-qoder-backend/src/b3_backend/http_api/auth.py#L11-L25)
+- Admin 400 on template bootstrap
+  - Cause: Missing `QODER_ENVIRONMENT_ID` or `QODER_MODEL`.
+  - Resolution: Set required environment variables.
+  - References: [admin.py:25-31](file://b3-qoder-backend/src/b3_backend/http_api/admin.py#L25-L31)
+- Admin 502
+  - Cause: Upstream admin API failure.
+  - Resolution: Inspect upstream status and retry with idempotency keys.
+  - References: [admin.py:32-40](file://b3-qoder-backend/src/b3_backend/http_api/admin.py#L32-L40)
+- SSE 401
+  - Cause: Expired or invalid identity token.
+  - Resolution: Refresh identity SAT and reconnect; consumer handles this automatically.
+  - References: [sse_consumer.py:89-92](file://b3-qoder-backend/src/b3_backend/forward/sse.py#L89-L92)
+- SSE premature EOF
+  - Cause: Stream ended without terminal event.
+  - Resolution: Consumer reconnects with last known cursor and gap-fills via history endpoint.
+  - References: [sse_consumer.py:102-103](file://b3-qoder-backend/src/b3_backend/forward/sse.py#L102-L103)
+- MCP permission denied
+  - Cause: Mismatch between caller scope and `customer_id`, or insufficient permissions.
+  - Resolution: Ensure correct token type and provide matching `customer_id` for workspace calls.
+  - References: [server.py:28-44](file://b3-qoder-backend/src/b3_backend/mcp_bridge/server.py#L28-L44), [business_tools.py:33-50](file://b3-qoder-backend/src/b3_backend/tools/business.py#L33-L50)
 
 **Section sources**
-- [B3Networks Qoder Integration Architecture.html:136-195](file://B3Networks%20Qoder%20Integration%20Architecture.html#L136-L195)
+- [auth.py:11-25](file://b3-qoder-backend/src/b3_backend/http_api/auth.py#L11-L25)
+- [admin.py:25-40](file://b3-qoder-backend/src/b3_backend/http_api/admin.py#L25-L40)
+- [sse_consumer.py:89-103](file://b3-qoder-backend/src/b3_backend/forward/sse.py#L89-L103)
+- [server.py:28-44](file://b3-qoder-backend/src/b3_backend/mcp_bridge/server.py#L28-L44)
+- [business_tools.py:33-50](file://b3-qoder-backend/src/b3_backend/tools/business.py#L33-L50)
 
 ## Conclusion
-The B3Networks Qoder Integration provides a robust set of REST and WebSocket APIs for managing Templates, Identities, Sessions, and Events, along with real-time voice capabilities and comprehensive usage analytics. Proper authentication via Administrator and Identity SATs, careful handling of Idempotency-Key, and adherence to retry and stream recovery practices ensure reliable integrations. The AgentDuet SDK delivers inbound notifications over its persistent SessionManager connection and supports custom tool execution, while MCP and built-in tools extend agent capabilities.
+The B3 Networks Qoder Integration Backend exposes:
+- A secure admin REST API for template and identity management and file uploads.
+- A Streamable HTTP MCP service with strict caller scoping for business tools.
+- Robust SSE-based event streaming with crash-safe replay and deduplication.
 
-## Appendices
+Integration best practices:
+- Always present valid bearer tokens appropriate to the scope (admin, workspace, identity).
+- Use idempotency keys for write operations to handle retries safely.
+- Handle specialized errors such as session busy, identity disabled, and budget exceeded.
+- Monitor SSE reconnections and dedup behavior to maintain ordering and durability.
 
-### Practical Client Implementation Examples
-
-- Template Creation Flow
-  - Create environment (POST /environments).
-  - Create template (POST /templates) referencing environment_id and defining model/tools/MCP/skills/files.
-- Identity Onboarding
-  - Create Identity (POST /identities) with external_id.
-  - Optionally create Identity Config (POST /identities/{identity_id}/templates/{template_id}/config) to override behavior.
-- Session Turn Flow
-  - Create Session (POST /sessions) with template_id and identity_id.
-  - Submit user.message (POST /sessions/{id}/events).
-  - Subscribe to SSE (GET /sessions/{id}/events/stream) with Last-Event-ID and event_deltas[]=agent.message.
-  - Handle agent.message, tool_use/result, and session.usage events.
-- Realtime Voice Flow
-  - Create conversation (POST /realtime/conversations) with identity_id, template_id, and Idempotency-Key.
-  - Connect WebSocket (GET /realtime?conversation_id=conv_…) with Authorization: Bearer <Identity SAT>.
-  - Send audio.append frames (PCM16, 16 kHz, mono, Base64).
-  - Receive transcript.final and audio.delta/done; handle work.* events and playback receipts.
-
-**Section sources**
-- [B3Networks Qoder Integration Architecture.html:136-195](file://B3Networks%20Qoder%20Integration%20Architecture.html#L136-L195)
+[No sources needed since this section summarizes without analyzing specific files]

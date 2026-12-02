@@ -1,0 +1,1 @@
+Bootstraps the b3-qoder-backend process: loads pydantic-settings, composes FastAPI/AgentDuet/telecom services, and owns the single TaskGroup lifecycle with signal-driven shutdown.
